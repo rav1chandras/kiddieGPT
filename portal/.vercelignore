@@ -1,5 +1,6 @@
 .env
 .env.*
+env.vercel-import.local
 data/**
 node_modules/**
 **/local-settings.js

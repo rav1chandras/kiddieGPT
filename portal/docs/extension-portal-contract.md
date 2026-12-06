@@ -1,18 +1,23 @@
-# KiddieGPT — Extension ↔ Portal Contract (v1)
+# KiddieGPT — Extension ↔ Portal Contract (v2)
 
-Status: draft for the revamp. This is the boundary that turns the admin console's
-mock telemetry into real data.
+This contract covers the student session and learning API used by the extension.
 
 ## Roles
 - **Portal** (`server.js`): source of truth for accounts, entitlements, AI config,
   usage limits, and now usage telemetry.
-- **Extension** (side panel): authenticates as a parent, checks entitlement before
-  unlocking tools, respects daily caps, and reports usage after each action.
+- **Extension** (side panel): authenticates with the parent's credentials but
+  receives a student session. It can use learning tools for the family's profiles
+  but cannot change parent account settings, billing, profiles, or goals.
 
 ## Auth
-- Extension shows a parent sign-in (reuses existing `POST /api/auth/login`).
-- On success it stores the returned Bearer token in `chrome.storage.local`
-  (`kiddiegptPortalToken`) and sends `Authorization: Bearer <token>` on every call.
+- The extension uses `POST /api/auth/student/login` or
+  `/api/auth/student/otp/{request,verify}`. Portal handoff exchanges the parent
+  session at `POST /api/auth/student-session` before messaging the extension.
+- Only the student bearer token is stored in `chrome.storage.local`
+  (`kiddiegptStudentToken`). The legacy key is removed on startup. Parent portal
+  sessions issued before this change must sign in again.
+- PIN recovery uses `/api/auth/parent-lock/otp/{request,verify}`. Its five-minute
+  grant is kept in memory and usable only to set or reset the PIN, once.
 - Tokens are stateless HMAC (`verifyToken`); TTL from `AUTH_TOKEN_TTL_HOURS`.
 - On 401 → clear token, show sign-in. On 423 (locked) → show "account locked".
 
@@ -27,19 +32,30 @@ but credentials are not used so `*` is acceptable).
 
 ### GET /api/entitlements/me  (exists)
 The gate. Returns `{ active, status, locked, plan, familyId, ... }`.
-Extension unlocks paid tools only when `active === true`.
+Extension unlocks paid tools only when `childAccessAllowed === true`. Handoff
+requires `sessionRole === "student"`.
 Also carries the **tutor voice policy** the extension uses to build the student
 voice picker:
 ```
 { ..., ttsAllowedVoices: string[], ttsDefaultVoice: string, ttsModel: "gpt-4o-mini-tts" }
 ```
 
-### Tutor voice (TTS) — admin-controlled, student-chosen
+### Tutor Voice
 Text-model routing (`openaiModel`, e.g. `gpt-5.6-luna`) is **separate** from the
-tutor voice. The TTS model is pinned to `gpt-4o-mini-tts`.
+tutor voice. The default narration model is `gpt-realtime-2.1-mini`.
+`POST /api/ai/speech` opens a short, server-side Realtime session per text
+segment, screens the returned transcript, and returns 24 kHz mono PCM as
+`audio/wav`. It does not send microphone input. Legacy Speech API models
+still return `audio/mpeg`; the player and offline download support both.
+
+Teach Me offers up to 5, 15, 30, 45, or 60 minutes. It plans sequential
+chapters from the source and generates narration with the `tutor-chapter`
+operation only when the student starts or chooses **Keep listening**. Chapter
+word limits depend on the student's grade and remaining time. Short sources
+can finish early. Read Aloud does not use these duration choices.
 
 - **Admin** (portal → AI & Usage → Tutor voice) controls `ttsAllowedVoices`
-  (shortlist from the 13 supported voices) and `ttsDefaultVoice`. Server
+  (shortlist from voices supported by the selected model) and `ttsDefaultVoice`. Server
   validation: only supported voices, never empty (falls back to
   `["marin","cedar","sage"]`), and the default must be in the shortlist
   (auto-fixed to marin → cedar → sage otherwise).
@@ -62,8 +78,24 @@ extension can show "3 of 20 left" and block at 0:
   aiConfigured, remaining: { mathProblems, voiceMinutes } }
 ```
 
+### POST /api/ai/responses
+
+Send a named `operation`, the student and source context, and the learning
+material. The portal supplies instructions and filters output through the
+operation's response shape. Client-supplied system instructions and tool labels
+are not used. Legacy extensions need an update to call this API.
+
+The portal screens text and images and fails closed when safety checks are
+unavailable. PDFs go through an extraction operation; the resulting text is
+screened before it is returned or used by another operation. When parent answer
+restrictions apply, a separate review screens visible results for direct
+homework answers. It uses the configured OpenAI text model unless
+`AI_ANSWER_REVIEW_MODEL` is set, and its usage is metered. This review is a
+model-based safeguard, not a guarantee that every possible answer leak is
+detected. Math solutions themselves are sealed until PIN verification.
+
 ### POST /api/usage/report  (new)
-Called by the extension after a metered action. `requireParent`.
+Called by the extension after a metered action. Accepts student sessions.
 Request:
 ```
 { childId?: string,        // which student profile; defaults to family's primary
@@ -87,7 +119,9 @@ only `db.studentProgress`, and `POST /api/progress` is its sole writer. An
 extension that reports usage but never posts progress leaves that card showing
 "Your child's activity from the KiddieGPT extension will show here."
 
-`requireParent`. Request:
+Accepts student sessions. Progress records are keyed by family, server-issued
+child ID, and date. Legacy records with ambiguous ownership are not shared.
+Request:
 ```
 { childId?: string,          // must belong to this parent; omitted -> family's first child
   date: "YYYY-MM-DD",        // required; anything else -> 400 { error: "bad_date" }

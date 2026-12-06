@@ -36,6 +36,7 @@ function context() {
 
   Object.assign(box, {
     learningOwner: 'student-a', currentLearningOwner: () => box.learningOwner,
+    portalSession: null,
     MATH_SESSION_KEY: 'math', MATH_SESSION_TTL_MS: 86400000,
     mathCorrectionAttempts: new Map(), mathAnswersRevealed: true,
     storageGet: async () => ({ 'math:student-a': {
@@ -54,6 +55,7 @@ function context() {
     activityCache: { today: { lessons: 2 } }, activitySaveTimer: 0, activitySyncTimer: 0,
     mathBackgroundAbortController: null, pruneActivity: value => value,
     currentLearningOwner: () => 'student-b',
+    resetLearningTools() {},
     storageSet: async value => Object.assign(savedActivity, value),
     loadActivity: async () => ({ today: { lessons: 5 } }),
     restoreMathSession: async () => false, renderActivityDashboard() {}
@@ -67,6 +69,7 @@ function context() {
 
   Object.assign(box, {
     portalToken: 'real', OTP_TEST_TOKEN: 'test', portalSession: {}, MODELS: { defaultText: 'test' },
+    currentSourceKind: () => 'text', requireSource: () => true,
     portalBaseUrl: () => 'https://example.test', toolForCurrentView: () => 'math',
     fetch: async (_, { signal }) => new Promise((resolve, reject) => {
       signal.addEventListener('abort', () => reject(new DOMException('Cancelled', 'AbortError')));

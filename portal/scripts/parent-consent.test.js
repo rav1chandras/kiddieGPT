@@ -46,6 +46,9 @@ test("recorded consent gates child profiles and learning tools across the full l
     await call("/api/parent/family/profile", profile, parent.token, "PUT");
     assert.equal((await entitlement()).parentalConsent.status, "accepted");
     const childId = state().families.find(item => item.id === family.id).children[0].id;
+    const subscribed = state();
+    subscribed.families.find(item => item.id === family.id).subscriptionStatus = "active";
+    fs.writeFileSync(process.env.DATA_PATH, JSON.stringify(subscribed));
     const capture = await call("/api/capture/session", { childId }, parent.token);
 
     const old = state();

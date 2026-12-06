@@ -34,7 +34,9 @@
   };
   const DEFAULT_STANDARD_FRACTION = 0.5;                  // Standard = 50% of the band's Deep Dive max
   const DEFAULT_DEEP_DIVE_BANDS = ["3-5", "6-8", "9-12"]; // K-2 is always Standard (no Deep Dive)
+  const LESSON_MINUTES = [5, 15, 30, 45, 60];
   const DEFAULT_SPEECH_MODEL = "gpt-4o-mini-tts";
+  const REALTIME_SPEECH_MODEL = "gpt-realtime-2.1-mini";
   const DEFAULT_WORDS_PER_MINUTE = 130;                   // spoken pace (duration estimates only)
   const TTS_SAFE_CHAR_LIMIT = 4000;                       // stay under OpenAI's ~4096-char TTS limit
 
@@ -89,6 +91,52 @@
     const fromSession = session && typeof session.ttsModel === "string" ? session.ttsModel.trim() : "";
     const fromLocal = local && typeof local.ttsModel === "string" ? local.ttsModel.trim() : "";
     return fromSession || fromLocal || DEFAULT_SPEECH_MODEL;
+  }
+
+  function speechFormatForModel(model) {
+    return model === REALTIME_SPEECH_MODEL ? "wav" : "mp3";
+  }
+
+  function speechBlobFormat(blob) {
+    if (["audio/wav", "audio/wave", "audio/x-wav"].includes(blob?.type)) return "wav";
+    if (blob?.type === "audio/mpeg") return "mp3";
+    return "";
+  }
+
+  async function combineSpeechBlobs(blobs) {
+    const format = speechBlobFormat(blobs[0]);
+    if (!format || blobs.some(blob => speechBlobFormat(blob) !== format || !blob.size)) {
+      throw new Error("The audio segments use different or unsupported formats.");
+    }
+    if (format === "mp3") return new Blob(blobs, { type: "audio/mpeg" });
+    if (blobs.length === 1) return blobs[0];
+
+    // Realtime narration is 24 kHz mono PCM in a 44-byte WAV container.
+    // Join the sample data, not entire WAV files with repeated headers.
+    let combinedHeader;
+    let length = 0;
+    const samples = [];
+    const ascii = (header, offset) => String.fromCharCode(...header.slice(offset, offset + 4));
+    for (const blob of blobs) {
+      if (blob.size <= 44) throw new Error("A narration segment is incomplete.");
+      const header = new Uint8Array(await blob.slice(0, 44).arrayBuffer());
+      const view = new DataView(header.buffer);
+      const dataLength = view.getUint32(40, true);
+      if (ascii(header, 0) !== "RIFF" || ascii(header, 8) !== "WAVE"
+        || ascii(header, 12) !== "fmt " || ascii(header, 36) !== "data"
+        || view.getUint32(16, true) !== 16 || view.getUint16(20, true) !== 1
+        || view.getUint16(22, true) !== 1 || view.getUint32(24, true) !== 24000
+        || view.getUint16(34, true) !== 16 || dataLength % 2 || dataLength !== blob.size - 44) {
+        throw new Error("A narration segment has an incompatible WAV format.");
+      }
+      combinedHeader ||= header;
+      length += dataLength;
+      samples.push(blob.slice(44));
+    }
+    const combinedView = new DataView(combinedHeader.buffer);
+    combinedView.setUint32(4, length + 36, true);
+    combinedView.setUint32(40, length, true);
+    return new Blob([combinedHeader, ...samples], { type: "audio/wav" });
   }
 
   // Per-band DEEP DIVE max words (also the hard ceiling): session value else fallback.
@@ -164,6 +212,53 @@
       tone: TONE_BY_BAND[b] || TONE_BY_BAND["6-8"],
       sentenceComplexity: COMPLEXITY_BY_BAND[b] || COMPLEXITY_BY_BAND["6-8"]
     };
+  }
+
+  function normalizeLessonMinutes(value) {
+    const minutes = Number(value);
+    return LESSON_MINUTES.includes(minutes) ? minutes : LESSON_MINUTES[0];
+  }
+
+  function chapterWordCap(session, band) {
+    return Math.min(750, resolveDeepDiveMaxWords(session, band));
+  }
+
+  function planTutorChapters(text, minutes) {
+    const source = normalizeSource(text);
+    if (!source) return [];
+    // Aim for five-minute parts, but keep short sources intact. Long sources
+    // are split near paragraph or sentence boundaries, in their original order.
+    const count = Math.min(normalizeLessonMinutes(minutes) / 5, Math.max(1, Math.floor(countWords(source) / 250)));
+    if (count === 1) return [source];
+    const words = [...source.matchAll(/\S+/g)];
+    const chapters = [];
+    let start = 0;
+    for (let remaining = count; remaining > 1; remaining--) {
+      const target = start + Math.round((words.length - start) / remaining);
+      const window = Math.max(1, Math.floor((target - start) / 4));
+      let end = target, bestScore = Infinity;
+      for (let i = Math.max(start + 1, target - window); i <= Math.min(words.length - remaining + 1, target + window); i++) {
+        const previous = words[i - 1];
+        const gap = source.slice(previous.index + previous[0].length, words[i].index);
+        const priority = gap.includes("\n") ? 0 : /[.!?]["')\]]*$/.test(previous[0]) ? 1 : 2;
+        const score = priority * (window + 1) + Math.abs(i - target);
+        if (score < bestScore) { end = i; bestScore = score; }
+      }
+      chapters.push(source.slice(words[start].index, words[end].index).trim());
+      start = end;
+    }
+    chapters.push(source.slice(words[start].index));
+    return chapters;
+  }
+
+  function buildChapterConfig(session, band, availableMs, source) {
+    const gradeBand = normalizeBand(band);
+    const targetWords = Math.min(
+      chapterWordCap(session, gradeBand),
+      Math.floor(Math.max(0, availableMs) * resolveWordsPerMinute(session) / 60000),
+      Math.max(40, Math.ceil(countWords(source) * 1.5))
+    );
+    return { gradeBand, targetWords, tone: TONE_BY_BAND[gradeBand], sentenceComplexity: COMPLEXITY_BY_BAND[gradeBand] };
   }
 
   // ---- Compact lesson prompt (item 5) ----------------------------------------
@@ -587,6 +682,9 @@
     normalizeBand,
     speechStyleFor,
     resolveSpeechModel,
+    speechBlobFormat,
+    speechFormatForModel,
+    combineSpeechBlobs,
     resolveDeepDiveMaxWords,
     resolveStandardFraction,
     resolveDeepDiveBands,
@@ -599,6 +697,9 @@
     tutorConfigVersion,
     speechStyleVersion,
     buildLessonConfig,
+    normalizeLessonMinutes,
+    planTutorChapters,
+    buildChapterConfig,
     buildLessonUserPayload,
     normalizeSource,
     splitSentences,

@@ -40,6 +40,21 @@
     return typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.sendMessage;
   }
 
+  async function handoffStudentSession(parentSession) {
+    var response = await fetch("/api/auth/student-session", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + parentSession }
+    });
+    if (!response.ok) throw new Error("Could not start a student session");
+    var data = await response.json();
+    return new Promise(function (resolve, reject) {
+      chrome.runtime.sendMessage(KG_EXTENSION_ID, { type: "KIDDIEGPT_SIGN_IN", token: data.token }, function (reply) {
+        if (chrome.runtime.lastError || !reply || !reply.ok) reject(new Error("Could not reach the extension"));
+        else resolve(reply);
+      });
+    });
+  }
+
   function initExtensionHandoff() {
     var connect = document.getElementById("connect-ext-cta");
     var install = document.getElementById("get-ext-cta");
@@ -55,12 +70,10 @@
       var note = document.getElementById("connect-ext-note");
       if (!token) { if (note) note.textContent = "Sign in here first"; return; }
       if (note) note.textContent = "Signing in…";
-      chrome.runtime.sendMessage(KG_EXTENSION_ID, { type: "KIDDIEGPT_SIGN_IN", token: token }, function (reply) {
-        if (chrome.runtime.lastError || !reply || !reply.ok) {
-          if (note) note.textContent = "Could not reach the extension";
-          return;
-        }
+      handoffStudentSession(token).then(function () {
         if (note) note.textContent = "Signed in — open the side panel";
+      }).catch(function () {
+        if (note) note.textContent = "Could not connect the extension";
       });
     });
   }
@@ -335,20 +348,17 @@
 
   async function createFamilyOnBackend(family) {
     try {
-      var response = await fetch("/api/families", {
-        method: "POST",
+      var response = await parentAuthFetch("/api/parent/family/profile", {
+        method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(family)
       });
       if (!response.ok) throw await response.json();
       var saved = await response.json();
       await loadBackendState();
-      return saved;
+      return saved.family;
     } catch (error) {
-      var families = readFamilies();
-      families.unshift(family);
-      writeFamilies(families);
-      return family;
+      throw error;
     }
   }
 
@@ -930,7 +940,7 @@
       }
       if (name === "overview" || name === "progress") { loadProgress(); }
       if (name === "subscription" && parentToken()) syncSubscriptionFromEntitlement().catch(function () {});
-      if (name === "support") { loadSupport(); loadFaq(); }
+      if (name === "support") { loadSupport(); loadFaq(); loadEmailPreferences(); }
       renderIcons();
     }
 
@@ -1150,6 +1160,55 @@
         var data = await res.json();
         if (res.ok) renderSupportThread(data.messages);
       } catch (error) { /* ignore */ }
+    }
+
+    function ensureEmailPreferencesUi() {
+      var anchor = document.querySelector(".account-settings .support-identity-summary");
+      if (!anchor || document.getElementById("email-preferences")) return;
+      anchor.insertAdjacentHTML("afterend", '<div class="email-preferences" id="email-preferences"><h4>Email preferences</h4><label><input type="checkbox" id="email-weekly-summary"><span><strong>Weekly learning summary</strong><small>Progress updates for your family.</small></span></label><label><input type="checkbox" id="email-product-offers"><span><strong>Product tips and offers</strong><small>Optional setup tips and plan offers by email. You can opt out any time.</small></span></label><p id="email-preferences-status" role="status"></p></div>');
+      document.querySelectorAll("#email-preferences input").forEach(function (input) {
+        input.addEventListener("change", saveEmailPreferences);
+      });
+    }
+
+    async function loadEmailPreferences() {
+      ensureEmailPreferencesUi();
+      if (!parentToken()) return;
+      try {
+        var res = await parentAuthFetch("/api/account/email-preferences");
+        var data = await res.json();
+        if (!res.ok) throw data;
+        document.getElementById("email-weekly-summary").checked = data.preferences.weeklySummary;
+        document.getElementById("email-product-offers").checked = data.preferences.productEmails;
+      } catch (error) {
+        document.getElementById("email-preferences-status").textContent = "Could not load email preferences.";
+      }
+    }
+
+    async function saveEmailPreferences() {
+      var section = document.getElementById("email-preferences");
+      var status = document.getElementById("email-preferences-status");
+      var inputs = Array.from(section.querySelectorAll("input"));
+      inputs.forEach(function (input) { input.disabled = true; });
+      status.textContent = "Saving…";
+      try {
+        var res = await parentAuthFetch("/api/account/email-preferences", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            weeklySummary: document.getElementById("email-weekly-summary").checked,
+            productEmails: document.getElementById("email-product-offers").checked
+          })
+        });
+        var data = await res.json();
+        if (!res.ok) throw data;
+        status.textContent = "Saved";
+      } catch (error) {
+        status.textContent = "Could not save. Your previous choices are unchanged.";
+        await loadEmailPreferences();
+      } finally {
+        inputs.forEach(function (input) { input.disabled = false; });
+      }
     }
 
     async function sendSupportMessage() {
@@ -2785,9 +2844,7 @@
           var result = await response.json();
           if (response.ok && result.active) {
             if (extensionReachable() && parentToken()) {
-              chrome.runtime.sendMessage(KG_EXTENSION_ID, { type: "KIDDIEGPT_SIGN_IN", token: parentToken() }, function () {
-                void chrome.runtime.lastError;
-              });
+              handoffStudentSession(parentToken()).catch(function () {});
             }
             var key = String(result.plan || "").toLowerCase().indexOf("year") >= 0 ? "yearly" : "monthly";
             setPaidPlan(key, "Subscription active", (result.plan || activePlan().name) + " is active for this family.");
@@ -3062,13 +3119,8 @@
         var readingLevel = profile.dataset.readingLevel || "";
         var goals = profileGoals(profile);
         var firstGoal = goals.find(function (item) { return !item.completed; }) || goals[0] || { goal: "", reward: "" };
-        // Each card carries a stable id so a re-save keeps the same child id and
-        // its already-synced progress/usage stays attached. New cards mint one
-        // once and remember it here.
-        var stableId = profile.dataset.childId;
-        if (!stableId) { stableId = "child_" + makeId(); profile.dataset.childId = stableId; }
         return {
-          id: stableId,
+          id: profile.dataset.childId || undefined,
           studentName: name,
           grade: gradeLabel(grade),
           readingLevel: readingLevel,
@@ -4059,7 +4111,7 @@
       clone.dataset.slideIndex = String(count);
       var profile = clone.querySelector(".child-profile");
       setGoalLimitWarning(profile, "");
-      profile.dataset.childId = "child_" + makeId();
+      delete profile.dataset.childId;
       profile.dataset.savedStudentName = "";
       profile.dataset.readingLevel = "";
       profile.querySelector('[name="studentName"]').value = "";
@@ -4362,10 +4414,22 @@
       };
 
       finish.disabled = true;
-      var savedFamily = await createFamilyOnBackend(family);
-      finish.disabled = false;
+      var savedFamily;
+      try {
+        savedFamily = await createFamilyOnBackend(family);
+      } catch (error) {
+        completionTitle.textContent = "Could not save profiles";
+        completionText.textContent = error.error || error.message || "Please try again.";
+        completionPanel.classList.add("is-active");
+        return;
+      } finally {
+        finish.disabled = false;
+      }
 
       completionTitle.textContent = "Family is active";
+      document.querySelectorAll(".child-profile").forEach(function (profile, index) {
+        if (savedFamily.children[index]) profile.dataset.childId = savedFamily.children[index].id;
+      });
       completionText.textContent =
         savedFamily.children.length + " child " +
         (savedFamily.children.length === 1 ? "profile is" : "profiles are") +
@@ -5906,7 +5970,8 @@
     }
 
     function statusChip(status) {
-      return "<span class='state-chip " + text(status) + "'>" + text(status).replace(/_/g, " ") + "</span>";
+      var key = String(status || "").replace(/[^a-zA-Z0-9_-]/g, "");
+      return "<span class='state-chip " + key + "'>" + escapeHtml(text(status).replace(/_/g, " ")) + "</span>";
     }
 
     function rowDate(family, offset) {
@@ -6060,7 +6125,7 @@
       var icons = { deletion: "shield-alert", payment_suspended: "lock", dunning: "credit-card", refund: "receipt", cancel_scheduled: "calendar-x" };
       return "<div class='action-item'>" +
         "<span class='action-icon'><i data-lucide='" + (icons[item.category] || "circle-alert") + "'></i></span>" +
-        "<div><strong>" + text(item.title) + "</strong><small>" + text(item.detail) + (item.email ? " — " + text(item.email) : "") + "</small></div>" +
+        "<div><strong>" + escapeHtml(text(item.title)) + "</strong><small>" + escapeHtml(text(item.detail)) + (item.email ? " — " + escapeHtml(text(item.email)) : "") + "</small></div>" +
         "<span class='priority-pill " + pri.toLowerCase() + "'>" + pri + "</span>" +
       "</div>";
     }
@@ -6197,8 +6262,8 @@
           tutor: { readChars: 500, sourceChars: 500, maxOutputTokens: 500 }
         },
         tutorVoiceEnabled: true,
-        ttsModel: "gpt-4o-mini-tts",
-        supportedTtsModels: ["gpt-4o-mini-tts", "tts-1", "tts-1-hd"],
+        ttsModel: "gpt-realtime-2.1-mini",
+        supportedTtsModels: ["gpt-realtime-2.1-mini"],
         ttsDefaultVoice: "alloy",
         ttsAllowedVoices: DEFAULT_TTS_VOICES.slice(),
         supportedTtsVoices: SUPPORTED_TTS_VOICES,
@@ -6216,13 +6281,8 @@
     function renderTtsModelOptions(settings) {
       var sel = document.getElementById("tts-model");
       if (!sel) return;
-      var models = (settings.supportedTtsModels && settings.supportedTtsModels.length) ? settings.supportedTtsModels.slice() : ["gpt-4o-mini-tts"];
-      var current = settings.ttsModel || models[0];
-      if (sel.tagName === "INPUT") {
-        sel.value = current;
-        return;
-      }
-      if (models.indexOf(current) < 0) models = [current].concat(models);
+      var models = (settings.supportedTtsModels && settings.supportedTtsModels.length) ? settings.supportedTtsModels.slice() : ["gpt-realtime-2.1-mini"];
+      var current = models.includes(settings.ttsModel) ? settings.ttsModel : models[0];
       sel.innerHTML = models.map(function (m) {
         return '<option value="' + text(m) + '"' + (m === current ? " selected" : "") + ">" + text(m) + "</option>";
       }).join("");
@@ -6286,7 +6346,7 @@
         min: 0, max: 600, hint: "Daily cap on spoken explanations, per child.",
         get: function (s) { return Number(s.tutorVoiceMinutesPerUserDaily || 0); }
       }, {
-        name: "tutorStandardPercent", label: "Standard length (% of Deep Dive)",
+        name: "tutorStandardPercent", label: "Legacy Standard length (%)",
         min: 30, max: 90, hint: "Standard mode uses this share of each grade band's maximum. Applies to the grade bands below.",
         get: function (s) { return Math.round((Number(s.tutorStandardFraction) || 0.5) * 100); }
       }]
@@ -6331,12 +6391,11 @@
             '<small>' + text(x.hint) + '</small></label>';
         }).join("");
         if (extras) extras = '<div class="ai-tool-extras">' + extras + '</div>';
-        // Grade-band lesson lengths live with the Standard % that multiplies
-        // them. renderWordTargets fills this container immediately after.
+        // Keep the Standard % for older extensions that still use it.
         if (tool === "tutor") {
           extras += '<div class="ai-tool-bands">' +
-            '<p class="ai-group-label">Lesson length</p>' +
-            '<small class="ai-bands-note">Deep Dive maximum spoken words, by grade band. Standard mode uses the percentage above.</small>' +
+            '<p class="ai-group-label">Chapter word limits</p>' +
+            '<small class="ai-bands-note">Teach Me uses up to 750 spoken words per chapter, or the lower grade limit below.</small>' +
             '<div id="tutor-word-targets"></div></div>';
         }
         return '<section class="ai-control-pane ai-tool-card">' +
@@ -6445,6 +6504,8 @@
 
     async function saveAiSettings(clearKey) {
       if (!aiSettingsForm) return;
+      var modelError = document.getElementById("tts-model-error");
+      if (modelError) modelError.hidden = true;
       setAiSettingsState("Saving", "warning");
       var voiceNames = collectVoiceNames();
       try {
@@ -6478,6 +6539,10 @@
         writeDevOutput(clearKey ? "OpenAI key cleared" : "AI controls saved", aiSettingsCache);
       } catch (error) {
         setAiSettingsState("Error", "error");
+        if (modelError && error?.code === "unsupported_tts_model") {
+          modelError.textContent = error.error;
+          modelError.hidden = false;
+        }
         writeDevOutput("AI controls save failed", error);
       }
     }
@@ -6743,7 +6808,7 @@
       if (!groups.length) { groupsEl.innerHTML = "<div class='digest-empty'>No issues in the last " + (data.windowDays || 7) + " days. All clear.</div>"; renderIcons(); return; }
       groupsEl.innerHTML = groups.map(function (g) {
         var samples = (g.samples || []).slice(0, 2).map(function (s) {
-          return "<li>" + text(s.detail) + (s.email ? " <em>· " + text(s.email) + "</em>" : "") + "</li>";
+          return "<li>" + escapeHtml(text(s.detail)) + (s.email ? " <em>· " + escapeHtml(text(s.email)) + "</em>" : "") + "</li>";
         }).join("");
         return "<article class='digest-group " + digestSevClass(g.severity) + "'>" +
           "<div class='digest-group-head'>" +
@@ -7315,8 +7380,8 @@
         var risk = familyRisk(family);
         var next = familyNextAction(family);
         return "<tr class='family-row' data-family-open='" + rowId + "'>" +
-          "<td>" + text(family.parentName) + "</td>" +
-          "<td>" + text(family.email) + "</td>" +
+          "<td>" + escapeHtml(text(family.parentName)) + "</td>" +
+          "<td>" + escapeHtml(text(family.email)) + "</td>" +
           "<td>" + text(familyLoginType(family)) + "</td>" +
           "<td>" + studentCount + "</td>" +
           "<td>" + planType + "</td>" +
@@ -7343,8 +7408,8 @@
         var consent = family.parentalConsent;
         var consentStatus = family.consentStatus || "pending";
         return "<tr>" +
-          "<td>" + text(family.parentName || "—") + "</td>" +
-          "<td>" + text(family.email || "—") + "</td>" +
+          "<td>" + escapeHtml(text(family.parentName || "—")) + "</td>" +
+          "<td>" + escapeHtml(text(family.email || "—")) + "</td>" +
           "<td>" + statusChip(consentStatus) + "</td>" +
           "<td>" + (consent?.acceptedAt ? rowDateTime(consent.acceptedAt) : "—") + "</td>" +
           "<td>" + text(consent?.policyVersion || "—") + "</td>" +
@@ -7374,7 +7439,7 @@
       renderRows("cancellation-request-table", cancellationRows.length ? cancellationRows.map(function (family) {
         var subscriptionId = family.cancellationSubscriptionId || family.stripeSubscriptionId || "";
         return "<tr>" +
-          "<td>" + text(family.parentName) + "<small>" + text(family.email) + "</small></td>" +
+          "<td>" + escapeHtml(text(family.parentName)) + "<small>" + escapeHtml(text(family.email)) + "</small></td>" +
           "<td>" + text(family.plan || moneyPlan()) + "</td>" +
           "<td>" + text(family.cancelReason || "Parent requested cancellation") + "</td>" +
           "<td>" + rowDateTime(family.cancelRequestedAt) + "</td>" +
@@ -7400,7 +7465,7 @@
         var upgrade = family.yearlyUpgrade || {};
         var monthlyIds = Array.isArray(upgrade.monthlySubscriptionIds) ? upgrade.monthlySubscriptionIds.join(", ") : "-";
         return "<tr>" +
-          "<td>" + text(family.parentName) + "<small>" + text(family.email) + "</small></td>" +
+          "<td>" + escapeHtml(text(family.parentName)) + "<small>" + escapeHtml(text(family.email)) + "</small></td>" +
           "<td><a class='stripe-link payment-id-link' href='https://dashboard.stripe.com/test/subscriptions/" + encodeURIComponent(monthlyIds.split(", ")[0] || "") + "' target='_blank' rel='noreferrer'>" + text(monthlyIds) + "</a></td>" +
           "<td><a class='stripe-link payment-id-link' href='https://dashboard.stripe.com/test/subscriptions/" + encodeURIComponent(upgrade.yearlySubscriptionId || "") + "' target='_blank' rel='noreferrer'>" + text(upgrade.yearlySubscriptionId || "-") + "</a></td>" +
           "<td>" + stripeUnixDateTime(upgrade.monthlyEndsAt) + "</td>" +
@@ -7431,8 +7496,8 @@
           ? (family.stripeSubscriptionId ? "Trial converting" : "Trial (no card)")
           : (String(family.plan || "").toLowerCase().indexOf("year") >= 0 ? "Yearly" : "Monthly");
         return "<tr>" +
-          "<td>" + text(family.parentName) + "</td>" +
-          "<td>" + text(family.email) + "</td>" +
+          "<td>" + escapeHtml(text(family.parentName)) + "</td>" +
+          "<td>" + escapeHtml(text(family.email)) + "</td>" +
           "<td>" + text(label) + "</td>" +
           "<td>" + statusChip(family.subscriptionStatus) + "</td>" +
           "<td>" + rowDateTime(row.iso) + "</td>" +
@@ -7447,7 +7512,7 @@
       renderRows("cancelled-subscription-table", cancelledRows.length ? cancelledRows.map(function (family) {
         var subscriptionId = family.cancellationSubscriptionId || family.stripeSubscriptionId || "";
         return "<tr>" +
-          "<td>" + text(family.parentName) + "<small>" + text(family.email) + "</small></td>" +
+          "<td>" + escapeHtml(text(family.parentName)) + "<small>" + escapeHtml(text(family.email)) + "</small></td>" +
           "<td>" + text(family.plan || moneyPlan()) + "</td>" +
           "<td>" + cancellationSourceChip(family) + "</td>" +
           "<td>" + text(family.cancelReason || "Cancelled") + "</td>" +
@@ -7481,7 +7546,7 @@
         var willCharge = cardOnFile ? money(Number((readPricing()[planKey] || {}).amount || 0)) : "";
         var subscriptionId = family.stripeSubscriptionId || "";
         return "<tr>" +
-          "<td>" + text(family.parentName) + "<small>" + text(family.email) + "</small></td>" +
+          "<td>" + escapeHtml(text(family.parentName)) + "<small>" + escapeHtml(text(family.email)) + "</small></td>" +
           "<td>" + text(family.plan || moneyPlan()) + "</td>" +
           "<td>" + (cardOnFile ? "<span class='state-chip trialing'>Card trial</span>" : "<span class='state-chip'>No-card trial</span>") + "</td>" +
           "<td>" + rowDateTime(family.trialEndsAt) + "</td>" +
@@ -7532,7 +7597,7 @@
         var reconciliation = reconciliationIssues(family);
         var row = "<tr class='" + (expandedPayment && expandedPayment.familyId === rowId && expandedPayment.paymentId === paymentId ? "is-expanded" : "") + "'>" +
           "<td>" + rowDateTime(payment.createdAt) + "</td>" +
-          "<td><strong>" + text(family.parentName || payment.email) + "</strong><small>" + text(family.email || payment.email) + "</small></td>" +
+          "<td><strong>" + escapeHtml(text(family.parentName || payment.email)) + "</strong><small>" + escapeHtml(text(family.email || payment.email)) + "</small></td>" +
           "<td>" + text(plan) + "</td>" +
           "<td>" + moneyFromCents(amountCents) + "</td>" +
           "<td>" + statusChip(status) + "</td>" +
@@ -7550,7 +7615,7 @@
         var rowId = familyRowId(family);
         var health = familyHealth(family);
         return "<tr data-exception-row='" + rowId + "'>" +
-          "<td><strong>" + text(family.parentName) + "</strong><small>" + text(family.email) + "</small></td>" +
+          "<td><strong>" + escapeHtml(text(family.parentName)) + "</strong><small>" + escapeHtml(text(family.email)) + "</small></td>" +
           "<td>" + text(family.plan || moneyPlan()) + "<small>" + text(family.subscriptionStatus) + " · " + text(paymentStatus(family)) + "</small></td>" +
           "<td>" + statusChip(health.status) + "<small>" + health.label + "</small></td>" +
           "<td>" + exceptionStatusText(family) + "</td>" +
@@ -7591,7 +7656,7 @@
       }).map(function (family, index) {
         var reason = family.subscriptionStatus === "cancelled" ? "Low usage" : family.paymentStatus === "failed" ? "Payment issue" : index % 2 === 0 ? "Too expensive" : "Not using it enough";
         var offer = reason === "Too expensive" ? "50% off for 1 month" : reason === "Payment issue" ? "Update card link" : "Starter mission";
-        return "<tr><td><strong>" + text(family.parentName) + "</strong><small>" + text(family.email) + "</small></td><td>" + reason + "</td><td>" + offer + "</td><td>" + statusChip(family.subscriptionStatus) + "</td><td><button type='button' class='table-action' data-retention-email='" + familyRowId(family) + "'>Send save</button></td></tr>";
+        return "<tr><td><strong>" + escapeHtml(text(family.parentName)) + "</strong><small>" + escapeHtml(text(family.email)) + "</small></td><td>" + reason + "</td><td>" + offer + "</td><td>" + statusChip(family.subscriptionStatus) + "</td><td><button type='button' class='table-action' data-retention-email='" + escapeHtml(familyRowId(family)) + "'>Send save</button></td></tr>";
       }));
 
       renderRows("deletion-table", pendingDeletes.length ? pendingDeletes.map(function (family) {
@@ -7637,8 +7702,8 @@
           ? Math.floor((Date.now() - new Date(family.createdAt).getTime()) / 86400000)
           : null;
         return "<tr>" +
-          "<td>" + text(family.parentName) + "</td>" +
-          "<td>" + text(family.email) + "</td>" +
+          "<td>" + escapeHtml(text(family.parentName)) + "</td>" +
+          "<td>" + escapeHtml(text(family.email)) + "</td>" +
           "<td>" + text(familyLoginType(family)) + "</td>" +
           "<td>" + childrenOf(family).length + "</td>" +
           "<td>" + statusChip(family.accountLocked ? "locked" : family.subscriptionStatus) + "</td>" +
@@ -7653,8 +7718,8 @@
       var endedRows = filteredEndedFamilies(families);
       renderRows("ended-table", endedRows.length ? endedRows.map(function (family) {
         return "<tr class='family-row' data-family-open='" + familyRowId(family) + "'>" +
-          "<td>" + text(family.parentName) + "</td>" +
-          "<td>" + text(family.email) + "</td>" +
+          "<td>" + escapeHtml(text(family.parentName)) + "</td>" +
+          "<td>" + escapeHtml(text(family.email)) + "</td>" +
           "<td>" + childrenOf(family).length + "</td>" +
           "<td>" + endedPlanHistory(family).map(function (label) { return "<span class='state-chip ready'>" + escapeHtml(label) + "</span>"; }).join(" ") + "</td>" +
           "<td>" + statusChip(family.subscriptionStatus) + "</td>" +
@@ -8869,7 +8934,7 @@
       try {
         var payload = await fetchJson("/api/dev/test-email", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", Authorization: "Bearer " + adminToken() },
           body: JSON.stringify({
             to: emailTestForm.elements.to.value.trim(),
             template: emailTestForm.elements.template.value

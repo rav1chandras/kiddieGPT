@@ -12,9 +12,12 @@ All templates use the shared grayscale HTML layout and a plain-text alternative.
 | confirm_new_email | Request to change email |
 | email_changed | Successful email change; sent to the old address |
 | consent_receipt | Signup verification or explicit parental consent acceptance |
+| consent_withdrawn | Parent withdraws consent for child learning tools |
 | payment_receipt | Positive paid Stripe invoice, deduplicated by invoice ID |
+| access_granted | Admin manually enables family access |
 | yearly_upgrade | Successful yearly upgrade or monthly-trial switch to yearly |
 | payment_failed | Failed Stripe invoice |
+| payment_dispute_notice | New Stripe dispute matched to a family; parent notified once per dispute |
 | payment_retry | Existing dunning reminder schedule |
 | access_paused | Dunning suspension |
 | renewal_reminder | Active auto-renewing plan within three days of its period end |
@@ -22,12 +25,12 @@ All templates use the shared grayscale HTML layout and a plain-text alternative.
 | refund_partial | Partial refund from admin action or refund webhook |
 | monthly_restored | Yearly refund with remaining monthly access |
 | renewal_resumed | Parent/admin keep-plan action or Stripe renewal re-enabled; once per period |
-| weekly_summary | Existing weekly schedule and parent opt-in; actual family usage |
+| weekly_summary | Existing weekly schedule unless the parent turns summaries off; actual family usage |
 | finish_setup | Existing setup-nudge schedule |
 | low_usage | Active account with no recorded activity for 14 days; at most every 30 days |
 | goal_completed | Goal changes to completed on profile save; deduplicated by child/goal/reward |
 | cancellation_scheduled | Parent/admin cancellation or Stripe cancellation scheduled |
-| subscription_ended | Immediate end, finalized cancellation, Stripe deletion, or reconciliation |
+| subscription_ended | Immediate end (including the admin family toggle), finalized cancellation, Stripe deletion, or reconciliation |
 | winback | Existing post-cancellation winback schedule; no invented discount |
 | support_reply | Admin reply; failures are queued for retry |
 | deletion_requested | Parent requests account deletion |
@@ -55,8 +58,9 @@ All templates use the shared grayscale HTML layout and a plain-text alternative.
 - Sent Postgres entries retain deduplication IDs but clear recipient/body payloads. Old queued learning notifications are suppressed after anonymization.
 - Delivery is at-least-once: a provider accepting an email followed by a lost response or process crash can still cause a duplicate. It is not an exactly-once guarantee.
 - Operator notices use `ADMIN_NOTIFY_EMAIL`, falling back to `ADMIN_EMAIL`.
+- Support replies set `Reply-To` to `SUPPORT_REPLY_TO_EMAIL` (default `support@kiddiegpt.com`); this must be a monitored mailbox.
 - Configure Postmark token, verified sender, correct `PUBLIC_ORIGIN`, and cron before live validation.
-- Winback, low-usage and setup promotions require `family.marketingConsent.acceptedAt`, no `revokedAt`, and a distinct `POSTMARK_BROADCAST_STREAM`. Existing accounts are NOT opted in automatically. Consent collection UI remains a prerequisite to enabling promotional campaigns.
+- Parents can opt into or out of product emails in Support > Account settings. Winback, low-usage and setup promotions require recorded `family.marketingConsent.acceptedAt`, no `revokedAt`, and a distinct `POSTMARK_BROADCAST_STREAM`. Existing accounts are not opted in automatically.
 - Promotions include Postmark's managed unsubscribe placeholder in HTML and plain text; Postmark maintains stream-specific suppression. These cannot fall back to SMTP or the transactional stream. `POSTMARK_MESSAGE_STREAM` continues to handle transactional messages. See https://postmarkapp.com/support/article/1208-how-to-add-an-unsubscribe-link.
 - Cancellation, trial and payment notices cannot be disabled through template toggles. Optional summaries, goal messages and promotions can be disabled.
 - Stale pending-refund and verification notices are suppressed at delivery after resolution. Provider acceptance followed by a lost response can still cause duplicate delivery.
@@ -66,4 +70,4 @@ All templates use the shared grayscale HTML layout and a plain-text alternative.
 
 `node --test scripts/email-templates.test.js scripts/email-events.test.js scripts/email-integration.test.js`
 
-The library contains 41 templates. These tests do not contact Postmark or live Stripe. The integration test uses an isolated temporary file database and mock webhooks. Real inbox/client rendering and a real Postgres delivery acceptance test remain release checks.
+The library contains 44 templates. The integration test checks the support reply's Postmark payload with a stubbed provider and uses mock Stripe webhooks, but it does not contact real Postmark or live Stripe. Real inbox/client rendering and a real Postgres delivery acceptance test remain release checks.

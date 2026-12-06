@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
 const { once } = require("node:events");
 const path = require("node:path");
+const { randomBytes } = require("node:crypto");
 const { Pool } = require("pg");
 const { acquireBillingLock } = require("../lib/billing-lock");
 
@@ -12,6 +13,7 @@ test("Postgres advisory locks and two server instances preserve upgrade/refund s
   if (!/localhost|127\.0\.0\.1/.test(url)) throw Error("Use a disposable local database.");
   const pool = new Pool({ connectionString: url });
   const children = [];
+  const authTokenSecret = randomBytes(32).toString("hex");
   try {
     const release = await acquireBillingLock(pool, "pg-test");
     const other = await pool.connect();
@@ -19,8 +21,8 @@ test("Postgres advisory locks and two server instances preserve upgrade/refund s
     assert.equal(locked.rows[0].locked, false);
     other.release(); await release();
     const start = async () => {
-      const script = `const a=require(${JSON.stringify(path.resolve(__dirname, "../lib/app"))}); a.initPersistence().then(()=>{const h=require(${JSON.stringify(require.resolve("express"))})();h.use((req,res,next)=>{const end=res.end.bind(res);res.end=(...args)=>{a.flushPending().then(()=>end(...args));return res;};next();});h.use(a.app);const s=h.listen(0,()=>process.send({port:s.address().port}));process.on('message',()=>s.close(()=>process.exit(0)));}).catch(e=>{console.error(e);process.exit(1)});`;
-      const child = spawn(process.execPath, ["-e", script], { env: { ...process.env, DB_DRIVER: "postgres", DATABASE_URL: url, POSTGRES_URL: url, REQUIRE_AUTH: "true", ADMIN_EMAIL: "admin@gmail.com", ADMIN_PASSWORD: "test-password", STRIPE_SECRET_KEY: "", STRIPE_WEBHOOK_SECRET: "", POSTMARK_SERVER_TOKEN: "", SMTP_HOST: "", AUTOPILOT_ENABLED: "false" }, stdio: ["ignore", "pipe", "pipe", "ipc"] });
+      const script = `const a=require(${JSON.stringify(path.resolve(__dirname, "../lib/app"))}); const {persistBeforeResponse}=require(${JSON.stringify(path.resolve(__dirname, "../lib/response-persistence"))}); a.initPersistence().then(()=>{const h=require(${JSON.stringify(require.resolve("express"))})();h.use(persistBeforeResponse({flush:a.flushPending,drain:a.drainEmailOutbox}));h.use(a.app);const s=h.listen(0,()=>process.send({port:s.address().port}));process.on('message',()=>s.close(()=>process.exit(0)));}).catch(e=>{console.error(e);process.exit(1)});`;
+      const child = spawn(process.execPath, ["-e", script], { env: { ...process.env, DB_DRIVER: "postgres", DATABASE_URL: url, POSTGRES_URL: url, AUTH_TOKEN_SECRET: authTokenSecret, REQUIRE_AUTH: "true", ADMIN_EMAIL: "admin@gmail.com", ADMIN_PASSWORD: "test-password", STRIPE_SECRET_KEY: "", STRIPE_WEBHOOK_SECRET: "", POSTMARK_SERVER_TOKEN: "", SMTP_HOST: "", AUTOPILOT_ENABLED: "false" }, stdio: ["ignore", "pipe", "pipe", "ipc"] });
       children.push(child);
       const [msg] = await once(child, "message");
       return `http://127.0.0.1:${msg.port}`;
@@ -66,6 +68,22 @@ test("Postgres advisory locks and two server instances preserve upgrade/refund s
     assert.equal(restored.stripeSubscriptionId, "sub_mock_pg");
     assert.equal(restored.subscriptionStatus, "cancel_scheduled");
     assert.equal((await pool.query("SELECT count(*)::int AS n FROM billing_operations WHERE data->>'state'='completed' AND data->>'familyId'=$1", [f.id])).rows[0].n, 2);
+    const setControls = () => fetch(second + "/api/account/controls", {
+      method: "PUT", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+      body: JSON.stringify({ requireSteps: false })
+    });
+    await pool.query("CREATE FUNCTION test_reject_state_write() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic write failure'; END $$");
+    try {
+      await pool.query("CREATE TRIGGER test_reject_state_write BEFORE UPDATE ON app_state FOR EACH ROW EXECUTE FUNCTION test_reject_state_write()");
+      const failed = await setControls();
+      assert.equal(failed.status, 503);
+      assert.equal((await failed.json()).ok, undefined);
+      assert.notEqual((await data()).families.find(x => x.id === f.id).controls?.requireSteps, false);
+    } finally {
+      await pool.query("DROP TRIGGER IF EXISTS test_reject_state_write ON app_state");
+      await pool.query("DROP FUNCTION test_reject_state_write()");
+    }
+    assert.equal((await setControls()).status, 200, "A later request can persist without restarting the server");
   } finally {
     for (const child of children) { child.send("stop"); await once(child, "exit"); }
     await pool.end();

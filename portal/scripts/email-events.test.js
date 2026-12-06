@@ -5,11 +5,17 @@ const { enqueueEmail, retryDelay, drainPostgres } = require("../lib/email-outbox
 const family = { id: "f1", email: "parent@example.com", parentName: "Parent", plan: "Family Monthly", currentPeriodEnd: "2027-01-01", parentalConsent: { acceptedAt: "2026-01-01", policyVersion: "v2" } };
 
 test("account and billing audit events map to the intended templates", () => {
-  for (const [action, key] of Object.entries({ "account.password.change": "password_changed", "auth.password_reset.complete": "password_changed", "privacy.parental_consent.accepted": "consent_receipt", "privacy.parental_consent.withdrawn": "consent_withdrawn", "account.delete.request": "deletion_requested", "subscription.resume": "renewal_resumed", "subscription.upgrade_yearly": "yearly_upgrade", "subscription.cancel_requested": "cancellation_scheduled", "goal.completed": "goal_completed", "support.message": "op_new_support" })) {
+  for (const [action, key] of Object.entries({ "account.password.change": "password_changed", "auth.password_reset.complete": "password_changed", "privacy.parental_consent.accepted": "consent_receipt", "privacy.parental_consent.withdrawn": "consent_withdrawn", "account.delete.request": "deletion_requested", "subscription.resume": "renewal_resumed", "subscription.upgrade_yearly": "yearly_upgrade", "subscription.cancel_requested": "cancellation_scheduled", "subscription.start.manual": "access_granted", "subscription.end.immediate": "subscription_ended", "goal.completed": "goal_completed", "support.message": "op_new_support" })) {
     assert.equal(emailEvents(action, {}, family, "event")[0].key, key);
   }
   assert.deepEqual(emailEvents("auth.signup.otp_verified", {}, family, "event").map(x => x.key), ["welcome", "consent_receipt"]);
   assert.deepEqual(emailEvents("auth.login", {}, family, "event"), []);
+});
+test("a new dispute notifies the parent and operator without repeating the parent notice for status changes", () => {
+  const opened = emailEvents("stripe.dispute", { disputeId: "dp_1", type: "charge.dispute.created", status: "needs_response" }, family, "event");
+  assert.deepEqual(opened.map(x => x.key), ["op_dispute", "payment_dispute_notice"]);
+  const updated = emailEvents("stripe.dispute", { disputeId: "dp_1", type: "charge.dispute.updated", status: "under_review" }, family, "event");
+  assert.deepEqual(updated.map(x => x.key), ["op_dispute"]);
 });
 test("email change notifies the old address", () => {
   assert.equal(emailEvents("account.email_change.complete", { oldEmail: "old@example.com", newEmail: "new@example.com" }, family, "event")[0].data.email, "old@example.com");

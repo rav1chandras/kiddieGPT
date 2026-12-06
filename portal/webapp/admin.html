@@ -654,8 +654,9 @@
                   <small>Used for “Reconsider and solve it again” and geometry retries.</small>
                 </label>
                 <label>Tutor voice (TTS) model
-                  <input type="text" name="ttsModel" id="tts-model" placeholder="gpt-4o-mini-tts" autocomplete="off">
-                  <small>Speech model used for spoken explanations.</small>
+                  <select name="ttsModel" id="tts-model"><option value="gpt-realtime-2.1-mini">gpt-realtime-2.1-mini</option></select>
+                  <small>Recommended: gpt-realtime-2.1-mini. Legacy Speech API models remain selectable until retirement.</small>
+                  <small id="tts-model-error" role="alert" hidden></small>
                 </label>
                 <label>Tutor voices
                   <span class="ai-voice-row">

@@ -14,6 +14,7 @@ function node(selector) {
   return nodes.get(selector);
 }
 let html = '';
+const signupEmails = [];
 const gate = { querySelector: node, classList: { add() {}, remove() {} },
   set innerHTML(value) { html = value; nodes.clear(); }, get innerHTML() { return html; } };
 const box = {
@@ -25,7 +26,8 @@ const box = {
   storageGet: async () => ({}), ensureGateStyles() {}, portalGateEl: () => gate,
   escapeHtml: String, isReviewEmail: () => false, startResendCountdown() {},
   dismissGateToHome() {}, friendlyError: String, reportIssue() {},
-  PortalError: class extends Error { constructor(code) { super(code); this.code = code; } }
+  openSignupTab(email) { signupEmails.push(email); },
+  PortalError: class extends Error { constructor(code, status) { super(code); this.code = code; this.status = status; } }
 };
 vm.createContext(box);
 vm.runInContext(source.slice(source.indexOf('async function requestOtp('), source.indexOf('async function verifyOtp(')), box);
@@ -42,5 +44,15 @@ vm.runInContext(source.slice(source.indexOf('function renderPortalGate('), sourc
   node('#kg-gate-changeemail').listeners.click();
   assert.equal(box.otpState.step, 'email');
   assert.match(html, /Email me a code/);
-  console.log('Login flow passed: submit -> code entry + focus -> change email.');
+
+  box.fetch = async () => ({ ok: false, status: 404, json: async () => { throw new SyntaxError('Not JSON'); } });
+  await node('#kg-gate-form').listeners.submit({ preventDefault() {} });
+  assert.deepEqual(signupEmails, []);
+  assert.equal(box.otpState.step, 'email');
+  assert.match(node('#kg-gate-status').textContent, /otp_route_unavailable/);
+
+  box.fetch = async () => ({ ok: false, status: 404, json: async () => ({ ok: false, error: 'no_account' }) });
+  await node('#kg-gate-form').listeners.submit({ preventDefault() {} });
+  assert.deepEqual(signupEmails, ['student@gmail.com']);
+  console.log('Login flow passed: code entry, change email, and missing route vs. missing account.');
 })().catch(error => { console.error(error); process.exitCode = 1; });

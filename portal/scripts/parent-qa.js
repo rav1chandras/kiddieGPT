@@ -22,14 +22,22 @@ async function api(path, { method = "GET", token, body } = {}) {
   return { status: res.status, body: payload || {} };
 }
 
-async function newFamily(label, overrides = {}) {
+async function newFamily(label) {
   const email = `qa.${label}.${stamp}.${++seq}@gmail.com`;
-  const created = await api("/api/families", {
+  const created = await api("/api/auth/signup", {
     method: "POST",
-    body: { email, parentName: `QA ${label}`, password: PW, ...overrides }
+    body: { email, name: `QA ${label}`, password: PW }
   });
-  const login = await api("/api/auth/login", { method: "POST", body: { email, password: PW, role: "parent" } });
-  return { email, familyId: created.body.id, token: login.body.token, created, login };
+  if (created.body.deliveryMode !== "mock") throw new Error("QA requires a local mock mail provider.");
+  const db = JSON.parse(fs.readFileSync(DB, "utf8"));
+  const otp = db.emailLogs.find(log => log.to === email)?.preview?.match(/\b\d{6}\b/)?.[0];
+  if (!otp) throw new Error("Missing local signup code.");
+  const login = await api("/api/auth/verify-otp", { method: "POST", body: { email, otp } });
+  const token = login.body.token;
+  if (!token) throw new Error("Signup verification failed.");
+  await api("/api/parent/consent", { method: "POST", token, body: { accepted: true } });
+  const family = await api("/api/auth/me", { token });
+  return { email, familyId: family.body.family.id, token, created, login };
 }
 
 // Mock checkout: create session, then confirm it (mirrors the webhook).

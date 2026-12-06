@@ -26,10 +26,12 @@ function emailEvents(action, p, family = {}, eventId) {
     case "subscription.cancel.mock":
     case "subscription.cancel_requested.mock": add("cancellation_scheduled", family.cancelAccessUntil); break;
     case "subscription.trial_cancelled":
+    case "subscription.end.immediate":
     case "subscription.end_now":
     case "subscription.end_now.mock":
     case "cancellation.finalise":
-    case "reconcile.cancel": add("subscription_ended", family.stripeSubscriptionId || family.cancelledAt); break;
+    case "reconcile.cancel": add("subscription_ended", p.subscriptionId || family.cancellationSubscriptionId || family.stripeSubscriptionId || family.cancelledAt); break;
+    case "subscription.start.manual": add("access_granted", family.manualSubscriptionStartedAt || eventId); break;
     case "subscription.resume":
     case "subscription.keep":
     case "subscription.keep.mock": add("renewal_resumed", family.currentPeriodEnd || eventId); break;
@@ -51,7 +53,10 @@ function emailEvents(action, p, family = {}, eventId) {
     case "support.message":
       add("op_new_support", p.id, { operator: true });
       add("support_received", p.id, { ticketId: p.id }); break;
-    case "stripe.dispute": add("op_dispute", `${p.disputeId}:${p.status}`, { operator: true, disputeStatus: p.status }); break;
+    case "stripe.dispute":
+      add("op_dispute", `${p.disputeId}:${p.status}`, { operator: true, disputeStatus: p.status });
+      if (p.type === "charge.dispute.created") add("payment_dispute_notice", p.disputeId);
+      break;
     case "goal.completed": add("goal_completed", p.goalId); break;
   }
   return result;

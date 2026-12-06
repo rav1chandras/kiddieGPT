@@ -14,7 +14,7 @@ chrome.runtime.onInstalled.addListener(() => {
 // payload is good. So the token is treated as untrusted input: verified against
 // the portal before it is stored, and discarded if it does not check out.
 const PORTAL_ORIGINS = ["https://app.kiddiegpt.com", "https://kiddiegpt1.vercel.app"];
-const TOKEN_KEY = "kiddiegptPortalToken";
+const TOKEN_KEY = "kiddiegptStudentToken";
 const EMAIL_KEY = "kiddiegptPortalEmail";
 
 async function adoptPortalToken(token, origin) {
@@ -25,6 +25,7 @@ async function adoptPortalToken(token, origin) {
   });
   if (!res.ok) throw new Error("token_rejected");
   const ent = await res.json();
+  if (ent.sessionRole !== "student") throw new Error("token_rejected");
   await chrome.storage.local.set({
     [TOKEN_KEY]: token,
     ...(ent?.email ? { [EMAIL_KEY]: ent.email } : {})

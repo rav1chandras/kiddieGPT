@@ -68,14 +68,16 @@ async function main() {
       goal: "Read every night", reward: "New book",
       learningGoals: [{ goal: "Read every night", reward: "New book", completed: false }] }
   ];
-  const saved = await api("/api/families", {
-    method: "POST",
-    body: { email: EMAIL, parentName: "Mona Monthly", children }
+  const saved = await api("/api/parent/family/profile", {
+    method: "PUT", token,
+    body: { parentName: "Mona Monthly", children }
   });
-  console.log("students saved:", (saved.body.children || []).map((c) => c.studentName).join(", "));
+  if (saved.status !== 200) throw new Error("Profile save failed: " + JSON.stringify(saved.body));
+  const savedChildren = saved.body.family.children || [];
+  console.log("students saved:", savedChildren.map((c) => c.studentName).join(", "));
 
   for (const [name, rows] of Object.entries(PLAN)) {
-    const child = (saved.body.children || []).find((c) => c.studentName === name);
+    const child = savedChildren.find((c) => c.studentName === name);
     if (!child) { console.log("no child for", name); continue; }
     for (const row of rows) {
       const { back, quizzes, ...bucket } = row;

@@ -73,13 +73,54 @@ test("real routes queue signup, billing, goals, security and deletion notices wi
     await runLifecycleSweep("test");
     assert.equal(mail("renewal_reminder").length, 1);
     assert.equal(mail("weekly_summary").length, 1);
+    const preferences = await call("/api/account/email-preferences", undefined, token, "GET");
+    assert.deepEqual(preferences.preferences, { weeklySummary: true, productEmails: false });
+    await call("/api/account/email-preferences", { weeklySummary: true, productEmails: true }, token, "PUT");
+    assert.ok(readFamily().marketingConsent.acceptedAt);
+    await runLifecycleSweep("test");
+    assert.equal(mail("low_usage").length, 1, "Product emails only queue after explicit opt-in");
+    await call("/api/account/email-preferences", { weeklySummary: false, productEmails: false }, token, "PUT");
+    assert.ok(readFamily().marketingConsent.revokedAt);
+    assert.deepEqual((await call("/api/account/email-preferences", undefined, token, "GET")).preferences,
+      { weeklySummary: false, productEmails: false });
     const profile = { children: [{ id: "c1", studentName: "Alex", grade: 5, learningGoals: [{ goal: "Practice", reward: "Game", completed: true }] }] };
-    await call("/api/parent/family/profile", profile, token, "PUT");
+    const savedProfile = await call("/api/parent/family/profile", profile, token, "PUT");
+    profile.children[0].id = savedProfile.family.children[0].id;
     await call("/api/parent/family/profile", profile, token, "PUT");
     assert.equal(mail("goal_completed").length, 1);
     await call("/api/support/message", { message: "Please help with my plan", category: "Billing" }, token);
     assert.equal(mail("support_received").length, 1);
     assert.match(mail("support_received")[0].message, /Reference:/);
+    const admin = await call("/api/auth/login", { email: "admin@gmail.com", password: "test-password", role: "admin" });
+    const originalFetch = global.fetch;
+    const previousEmailEnv = {
+      token: process.env.POSTMARK_SERVER_TOKEN,
+      from: process.env.POSTMARK_FROM_EMAIL,
+      replyTo: process.env.SUPPORT_REPLY_TO_EMAIL
+    };
+    let sentSupport;
+    process.env.POSTMARK_SERVER_TOKEN = "postmark-test-token";
+    process.env.POSTMARK_FROM_EMAIL = "support@kiddiegpt.com";
+    process.env.SUPPORT_REPLY_TO_EMAIL = "replies@kiddiegpt.com";
+    global.fetch = (url, options) => {
+      if (String(url) === "https://api.postmarkapp.com/email") {
+        sentSupport = JSON.parse(options.body);
+        return Promise.resolve(new Response(JSON.stringify({ MessageID: "pm-test" }), { status: 200 }));
+      }
+      return originalFetch(url, options);
+    };
+    try {
+      const reply = await call(`/api/admin/support/${state().supportMessages[0].id}/reply`, { message: "We can help." }, admin.token);
+      assert.equal(reply.delivered, true);
+      assert.equal(sentSupport.ReplyTo, "replies@kiddiegpt.com");
+      assert.equal(sentSupport.MessageStream, "outbound");
+    } finally {
+      global.fetch = originalFetch;
+      process.env.POSTMARK_SERVER_TOKEN = previousEmailEnv.token;
+      process.env.POSTMARK_FROM_EMAIL = previousEmailEnv.from;
+      if (previousEmailEnv.replyTo === undefined) delete process.env.SUPPORT_REPLY_TO_EMAIL;
+      else process.env.SUPPORT_REPLY_TO_EMAIL = previousEmailEnv.replyTo;
+    }
     const actionInvoice = { ...invoice, id: "in_verify", hosted_invoice_url: "https://invoice.stripe.com/test" };
     for (const id of ["evt_action_1", "evt_action_2"]) await call("/api/stripe/webhook", { id, type: "invoice.payment_action_required", data: { object: actionInvoice } });
     assert.equal(mail("payment_verification").length, 1);
@@ -91,9 +132,18 @@ test("real routes queue signup, billing, goals, security and deletion notices wi
     await call("/api/account/request-email-change", { newEmail: "integration.new@gmail.com" }, token);
     ({ token } = await call("/api/account/confirm-email-change", { newEmail: "integration.new@gmail.com", otp: code() }, token));
     assert.equal(mail("email_changed")[0].to, "integration@gmail.com");
+    await call(`/api/admin/users/${family.id}/subscription-toggle`, { action: "start" }, admin.token);
+    assert.equal(mail("access_granted").length, 1);
+    await call(`/api/admin/users/${family.id}/subscription-toggle`, { action: "end" }, admin.token);
+    assert.equal(mail("subscription_ended").length, 1);
+    const dispute = { id: "dp_test", object: "dispute", payment_intent: readFamily().stripePaymentId,
+      charge: "ch_test", status: "needs_response", amount: 1900, currency: "usd" };
+    await call("/api/stripe/webhook", { id: "evt_dispute_1", type: "charge.dispute.created", data: { object: dispute } });
+    await call("/api/stripe/webhook", { id: "evt_dispute_2", type: "charge.dispute.updated", data: { object: { ...dispute, status: "under_review" } } });
+    assert.equal(mail("payment_dispute_notice").length, 1);
+    assert.equal(mail("op_dispute").length, 2);
     await call("/api/account/delete-request", {}, token);
     assert.equal(mail("deletion_requested").length, 1);
-    const admin = await call("/api/auth/login", { email: "admin@gmail.com", password: "test-password", role: "admin" });
     await call(`/api/admin/users/${family.id}/anonymize`, {}, admin.token);
     assert.equal(mail("deletion_completed")[0].to, "integration.new@gmail.com");
     assert.equal(mail("deletion_requested").length, 0);

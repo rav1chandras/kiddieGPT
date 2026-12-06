@@ -13,8 +13,8 @@ const render = (key, data) => box.renderTemplate(key, data);
 const sample = vm.runInContext("EMAIL_SAMPLE", box);
 const keys = vm.runInContext("EMAIL_TEMPLATES.map(t => t.key)", box);
 
-test("all 42 templates render HTML and meaningful plain text", () => {
-  assert.equal(keys.length, 42);
+test("all 44 templates render HTML and meaningful plain text", () => {
+  assert.equal(keys.length, 44);
   for (const key of keys) {
     const result = render(key, sample);
     assert.ok(result.text.length > 100, key);
@@ -69,4 +69,6 @@ test("trial upgrade, deletion and reminder wording matches actual billing behavi
   assert.match(reminder.text, /introductory offer ends/);
   assert.match(render("winback", {}).text, /pm:unsubscribe/);
   assert.doesNotMatch(render("payment_receipt", {}).text, /pm:unsubscribe/);
+  assert.match(render("access_granted", {}).text, /did not charge your card/);
+  assert.match(render("payment_dispute_notice", {}).text, /access has stopped/);
 });

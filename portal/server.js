@@ -11,6 +11,7 @@
 const express = require("express");
 const { app, initPersistence, flushPending, runLifecycleSweep, drainEmailOutbox } = require("./lib/app");
 const { createPersistenceReady } = require("./lib/persistence-ready");
+const { persistBeforeResponse } = require("./lib/response-persistence");
 
 const port = Number(process.env.PORT || 3000);
 const onVercel = Boolean(process.env.VERCEL);
@@ -24,25 +25,12 @@ const ready = createPersistenceReady(initPersistence);
 if (!onVercel) ready().catch((error) => console.error("Persistence init failed:", error.message));
 
 const server = express();
+const durableResponse = persistBeforeResponse({ flush: flushPending, drain: drainEmailOutbox });
 
 // Registered before the app is mounted, so every request waits for persistence.
 server.use((req, res, next) => {
   ready().then(
-    () => {
-      // Vercel may suspend the instance once a response finishes, so make sure
-      // any queued Postgres write has landed first. No-op for the file driver.
-      const end = res.end;
-      res.end = function (...args) {
-        res.end = end;
-        flushPending()
-          .then(() => req.method === "GET" ? 0 : drainEmailOutbox())
-          .then(flushPending)
-          .catch(error => console.error("Response persistence/email flush failed:", error.message))
-          .finally(() => end.apply(res, args));
-        return res;
-      };
-      next();
-    },
+    () => durableResponse(req, res, next),
     (error) => {
       console.error("Persistence unavailable:", error.message);
       res.set("Retry-After", "2").status(503).json({ error: "Service temporarily unavailable. Please try again shortly." });

@@ -258,6 +258,31 @@ async function run() {
     ok("partial cache: first was a hit, second a miss", segments[0].hit === true && segments[1].hit === false);
   }
 
+  {
+    function wav(pcm) {
+      const h = Buffer.alloc(44);
+      h.write("RIFF");
+      h.writeUInt32LE(36 + pcm.length, 4);
+      h.write("WAVEfmt ", 8);
+      h.writeUInt32LE(16, 16);
+      h.writeUInt16LE(1, 20);
+      h.writeUInt16LE(1, 22);
+      h.writeUInt32LE(24000, 24);
+      h.writeUInt32LE(48000, 28);
+      h.writeUInt16LE(2, 32);
+      h.writeUInt16LE(16, 34);
+      h.write("data", 36);
+      h.writeUInt32LE(pcm.length, 40);
+      return new Blob([h, Uint8Array.from(pcm)], { type: "audio/wav" });
+    }
+    const joined = await TV.combineSpeechBlobs([wav([2, 3]), wav([4, 5, 6, 7])]);
+    const bytes = Buffer.from(await joined.arrayBuffer());
+    eq("Realtime WAV join: preserved audio format", TV.speechBlobFormat(joined), "wav");
+    eq("Realtime WAV join: data length", bytes.readUInt32LE(40), 6);
+    eq("Realtime WAV join: container length", bytes.readUInt32LE(4), 42);
+    eq("Realtime WAV join: ordered samples without extra header", [...bytes.subarray(44)], [2, 3, 4, 5, 6, 7]);
+  }
+
   // ---- Report -------------------------------------------------------------
   console.log(`\nTutor voice pipeline tests: ${passed} passed, ${failed} failed`);
   if (failed) {

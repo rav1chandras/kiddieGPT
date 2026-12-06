@@ -6,7 +6,8 @@ const source = fs.readFileSync(path.join(__dirname, '../../portal/lib/app.js'), 
 const handlers = {};
 const family = { children: [{ id: 'child1', studentName: 'Student', learningGoals: [{ goal: 'Read', reward: 'Movie', completed: false }] }] };
 const db = { families: [family], users: [] };
-const box = { crypto: require('node:crypto'), requireParent() {}, requireParentalConsent() {},
+const box = { crypto: require('node:crypto'), requireParent() {}, requireLearningSession() {}, requireParentalConsent() {},
+  sourcePermissions: require('../../portal/lib/source-permissions').sourcePermissions,
   app: { post: (url, ...args) => handlers[url] = args.at(-1), put: (url, ...args) => handlers[url] = args.at(-1) },
   readDb: () => db, mutateDb: fn => fn(db), parentFamilyForIdentity: () => family, makeId: () => 'id', audit() {} };
 vm.createContext(box);

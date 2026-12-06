@@ -5,7 +5,7 @@ services:
       dockerfile: Dockerfile
     container_name: kiddiegpt-web
     ports:
-      - "8080:80"
+      - "127.0.0.1:8080:80"
     environment:
       STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
       STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
@@ -27,7 +27,7 @@ services:
       PARENT_TEST_PASSWORD: ${PARENT_TEST_PASSWORD:-kiddiegpt123}
       REVIEW_EMAIL: ${REVIEW_EMAIL:-chrome-review@kiddiegpt.com}
       CHROME_REVIEW_MODE: ${CHROME_REVIEW_MODE:-false}
-      AUTH_TOKEN_SECRET: ${AUTH_TOKEN_SECRET:-dev_kiddiegpt_change_me}
+      AUTH_TOKEN_SECRET: ${AUTH_TOKEN_SECRET:-}
       AUTH_TOKEN_TTL_HOURS: ${AUTH_TOKEN_TTL_HOURS:-24}
       EMAIL_OTP_TTL_MINUTES: ${EMAIL_OTP_TTL_MINUTES:-10}
       ALLOWED_PARENT_EMAIL_DOMAINS: ${ALLOWED_PARENT_EMAIL_DOMAINS:-gmail.com,yahoo.com,aol.com,outlook.com,hotmail.com,icloud.com,kiddiegpt.com}

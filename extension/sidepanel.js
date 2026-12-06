@@ -24,7 +24,7 @@ const storageFallback = "kiddiegptSettings";
 // The extension authenticates as a parent against the KiddieGPT portal, checks
 // entitlement, and routes all AI calls through the portal proxy (the OpenAI key
 // lives server-side and never ships in the extension).
-const PORTAL_TOKEN_KEY = "kiddiegptPortalToken";
+const PORTAL_TOKEN_KEY = "kiddiegptStudentToken";
 const PORTAL_EMAIL_KEY = "kiddiegptPortalEmail";
 const PORTAL_CHILD_KEY = "kiddiegptPortalChildId";
 // Deployed portal host — the ONE place to change when the custom domain
@@ -117,6 +117,7 @@ function storageRemove(keys) {
 }
 
 async function loadPortalToken() {
+  await storageRemove(["kiddiegptPortalToken"]);
   const data = await storageGet([PORTAL_TOKEN_KEY, PORTAL_EMAIL_KEY, PORTAL_CHILD_KEY]);
   portalToken = data[PORTAL_TOKEN_KEY] || "";
   return {
@@ -126,16 +127,19 @@ async function loadPortalToken() {
   };
 }
 
-async function portalFetch(path, { method = "GET", body, raw = false, signal } = {}) {
+async function portalFetch(path, { method = "GET", body, raw = false, signal, token = portalToken } = {}) {
   const headers = { "Content-Type": "application/json" };
-  if (portalToken) headers.Authorization = `Bearer ${portalToken}`;
+  if (token) headers.Authorization = `Bearer ${token}`;
   const response = await fetch(`${portalBaseUrl()}${path}`, {
     method,
     signal,
     headers,
     body: body ? JSON.stringify(body) : undefined
   });
-  if (response.status === 401) { await portalSignOut(); throw new PortalError("auth_required", 401); }
+  if (response.status === 401) {
+    if (token === portalToken) await portalSignOut();
+    throw new PortalError("auth_required", 401);
+  }
   if (raw) {
     if (!response.ok) {
       const text = await response.text().catch(() => "");
@@ -149,7 +153,7 @@ async function portalFetch(path, { method = "GET", body, raw = false, signal } =
 }
 
 async function portalSignIn(email, password) {
-  const response = await fetch(`${portalBaseUrl()}/api/auth/login`, {
+  const response = await fetch(`${portalBaseUrl()}/api/auth/student/login`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ email: String(email || "").trim(), password })
@@ -243,37 +247,41 @@ function resolveVoice(studentVoice) {
   return allowedVoices().includes(chosen) ? chosen : defaultVoice();
 }
 
-async function requestOtp(email) {
+async function requestOtp(email, recovery = false) {
   const clean = String(email || "").trim().toLowerCase();
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 30000);
   try {
-  const response = await fetch(`${portalBaseUrl()}/api/auth/otp/request`, {
+  const response = await fetch(`${portalBaseUrl()}/api/auth/${recovery ? "parent-lock" : "student"}/otp/request`, {
     method: "POST",
     signal: controller.signal,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ email: clean })
   });
   const data = await response.json().catch(() => ({}));
+  if (response.status === 404 && data?.error !== "no_account") {
+    throw new PortalError("otp_route_unavailable", response.status);
+  }
   if (!response.ok || !data.ok) throw new PortalError(data.error || "otp_request_failed", response.status, data);
+  if (recovery) return { ok: true };
   // Only the server can grant on-screen reviewer codes.
   otpState = { step: "code", email: clean, sentCode: data.testCode || "", sentAt: Date.now() };
-  void storageSet({ [PORTAL_EMAIL_KEY]: clean }).catch(() => {});
   return { ok: true, testCode: data.testCode || "" };
   } finally {
     clearTimeout(timeout);
   }
 }
 
-async function verifyOtp(email, code) {
+async function verifyOtp(email, code, recovery = false) {
   const clean = String(email || "").trim();
-  const response = await fetch(`${portalBaseUrl()}/api/auth/otp/verify`, {
+  const response = await fetch(`${portalBaseUrl()}/api/auth/${recovery ? "parent-lock" : "student"}/otp/verify`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ email: clean, otp: String(code || "").trim() })
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok || !data.token) throw new PortalError(data.error || "bad_code", response.status, data);
+  if (recovery) return { token: data.token };
   portalToken = data.token; // real portal bearer token
   await storageSet({ [PORTAL_TOKEN_KEY]: portalToken, [PORTAL_EMAIL_KEY]: clean });
   otpState = { step: "email", email: "", sentCode: "" };
@@ -298,7 +306,9 @@ function normalizeChildren(list) {
       name: String(child.name || child.studentName || child.firstName || `Student ${index + 1}`),
       grade: String(child.grade || child.gradeBand || ""),
       goals: Array.isArray(child.goals) ? child.goals : [],
-      goalStars: Math.max(0, Number(child.goalStars) || 0)
+      goalStars: Math.max(0, Number(child.goalStars) || 0),
+      sourcePermissions: child.sourcePermissions || {},
+      answerLockEnabled: child.answerLockEnabled !== false
     }))
     .filter(child => child.id);
 }
@@ -339,11 +349,13 @@ async function refreshEntitlement() {
     entitlementCheckFailed = false;
     const children = normalizeChildren(ent.children);
     portalSession = {
-      email: stored[PORTAL_EMAIL_KEY] || "",
+      email: ent.email || stored[PORTAL_EMAIL_KEY] || "",
       entitled: Boolean(ent.childAccessAllowed),
       status: ent.active && !ent.childAccessAllowed ? "parental_consent_required" : ent.status || ent.reason || "",
       plan: ent.plan || null,
       familyId: ent.familyId || "",
+      sourcePinConfigured: Boolean(ent.sourcePinConfigured),
+      parentLockConfigured: Boolean(ent.parentLockConfigured || ent.sourcePinConfigured),
       children,
       childId: pickChildId(stored[PORTAL_CHILD_KEY], children),
       // Admin-approved tutor voices (sanitized at use-time by allowedVoices()).
@@ -550,7 +562,8 @@ let regionCaptureTarget = "math";
 let selectedTutorCapture = null;
 let tutorAudioUrl = "";
 let tutorMode = "read";
-let tutorExplainDepth = "standard"; // "standard" | "deep" (Deep Dive; eligible bands only)
+let tutorLessonMinutes = 5;
+let tutorLessonSession = null;
 let tutorGradeBand = "6-8";        // cached from settings for synchronous UI decisions
 let tutorPlaybackRate = 1;
 let tutorSentences = [];
@@ -560,12 +573,10 @@ let tutorSentenceBounds = [];
 // The new cascaded/queued pipeline. The OLD single-blob flow stays reachable as
 // generateTutorVoiceLegacy() behind this flag until v2 is verified in the field.
 const TUTOR_VOICE_V2 = true;
-const AUDIO_FORMAT = "mp3";
+let tutorDownloadParts = [];
 let tutorQueue = null;              // TutorVoice.TutorAudioQueue instance
 let tutorSegments = [];            // [{ id, text, durationMs }] for transcript render
 let tutorController = null;         // AbortController for the active request
-let tutorActiveIdentity = "";       // request-identity of the in-flight request (dedup)
-let tutorActivePromise = null;      // the in-flight promise (dedup reuse)
 let tutorCurrentSentence = -1;
 let missionReadSeconds = 0;
 let missionReadTimerId = 0;
@@ -605,6 +616,106 @@ const TOOL_SOURCES = {
   math:    ["paste", "screenshot", "file", "qr"],
   explain: ["page", "screenshot", "file"]
 };
+
+const SOURCE_PERMISSION_KEYS = { browser: "activeTab", page: "activeTab", screenshot: "screenshot", file: "localFile", qr: "phoneScan" };
+const SOURCE_LOCK_MESSAGE = "Ask your parent to enable this source.";
+function studentSourcePermissions() {
+  return portalSession?.children?.find(c => c.id === portalSession.childId)?.sourcePermissions || {};
+}
+function sourceAllowed(source) {
+  const key = SOURCE_PERMISSION_KEYS[source] || source;
+  return studentSourcePermissions()[key] !== false;
+}
+function showSourceLockNotice() {
+  let notice = document.getElementById("sourceLockNotice");
+  if (!notice) {
+    notice = document.createElement("div");
+    notice.id = "sourceLockNotice";
+    notice.className = "source-lock-notice";
+    notice.setAttribute("role", "status");
+    document.body.appendChild(notice);
+  }
+  notice.textContent = SOURCE_LOCK_MESSAGE;
+  notice.hidden = false;
+  clearTimeout(showSourceLockNotice.timer);
+  showSourceLockNotice.timer = setTimeout(() => { notice.hidden = true; }, 3500);
+}
+function requireSource(source) {
+  if (sourceAllowed(source)) return true;
+  showSourceLockNotice();
+  return false;
+}
+function currentSourceKind() {
+  const tool = currentView === "page" || currentView === "screenshot" ? "explain" : currentView;
+  return SOURCE_PERMISSION_KEYS[sourceState[tool]] || "text";
+}
+function renderSourcePermissions() {
+  const permissions = studentSourcePermissions();
+  document.querySelectorAll("[data-source-option]").forEach(button => {
+    const locked = !sourceAllowed(button.dataset.sourceOption);
+    button.dataset.sourceLocked = String(locked);
+    button.setAttribute("aria-disabled", String(locked));
+    button.querySelector(".source-lock-icon")?.remove();
+    if (locked) button.insertAdjacentHTML("beforeend", '<svg class="source-lock-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>');
+    if (locked) button.title = SOURCE_LOCK_MESSAGE;
+    else button.removeAttribute("title");
+  });
+  document.querySelectorAll('[id$="BrowseButton"], .upload-zone, [data-action="math-capture-region"], [data-action="capture-screenshot"], [data-action="capture-tutor-screenshot"]').forEach(control => {
+    const locked = !sourceAllowed(control.matches('.upload-zone, [id$="BrowseButton"]') ? "file" : "screenshot");
+    control.dataset.sourceLocked = String(locked);
+    control.setAttribute("aria-disabled", String(locked));
+    if (locked) control.title = SOURCE_LOCK_MESSAGE;
+    else control.removeAttribute("title");
+  });
+  const settings = document.getElementById("sourcePermissionSettings");
+  const signature = JSON.stringify([portalSession?.email, portalSession?.childId, permissions]);
+  if (settings && settings.dataset.sourceSignature !== signature) {
+    settings.dataset.sourceSignature = signature;
+    document.querySelectorAll("[data-source-permission]").forEach(input => { input.checked = permissions[input.dataset.sourcePermission] !== false; });
+    const parentPin = document.getElementById("parentPinInput");
+    if (parentPin) parentPin.value = "";
+    document.getElementById("sourcePermissionStatus").textContent = "";
+  }
+  const help = document.getElementById("sourcePermissionHelp");
+  if (help) help.textContent = portalSession?.parentLockConfigured
+    ? "Enter the Parent Lock PIN above to save changes."
+    : "Set up Parent Lock above before changing source permissions.";
+  if (!sourceAllowed("qr")) {
+    stopPhoneCapture();
+    const qr = document.getElementById("mathQrCode");
+    if (qr) qr.innerHTML = "";
+  }
+}
+
+document.addEventListener("click", event => {
+  const locked = event.target.closest('[data-source-locked="true"]');
+  if (!locked) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  showSourceLockNotice();
+}, true);
+
+document.getElementById("saveSourcePermissions")?.addEventListener("click", async event => {
+  const button = event.currentTarget;
+  const pin = document.getElementById("parentPinInput");
+  const status = document.getElementById("sourcePermissionStatus");
+  const childId = portalSession?.childId;
+  const token = portalToken;
+  if (!portalSession?.parentLockConfigured) { status.textContent = "Set up Parent Lock above first."; return; }
+  if (!childId || !/^\d{4,6}$/.test(pin?.value || "")) { status.textContent = "Enter the Parent Lock PIN above to save changes."; pin?.focus(); return; }
+  const permissions = Object.fromEntries(Array.from(document.querySelectorAll("[data-source-permission]")).map(input => [input.dataset.sourcePermission, input.checked]));
+  button.disabled = true;
+  status.textContent = "Saving…";
+  try {
+    const result = await portalFetch("/api/parent/source-permissions", { method: "PUT", body: { childId, permissions, pin: pin.value } });
+    if (token !== portalToken || childId !== portalSession?.childId) return;
+    const child = portalSession.children.find(c => c.id === childId);
+    if (child) child.sourcePermissions = result.permissions;
+    renderSourcePermissions();
+    status.textContent = "Source permissions saved for this student.";
+  } catch (error) { status.textContent = friendlyError(error); }
+  finally { pin.value = ""; button.disabled = false; }
+});
 function toolAcceptsSource(tool, source) {
   return (TOOL_SOURCES[tool] || []).includes(source);
 }
@@ -693,7 +804,7 @@ function selectedStudentGradeBand() {
 function getSettings() {
   return new Promise(resolve => {
     const localDefaults = globalThis.KIDDIEGPT_LOCAL_SETTINGS || {};
-    const defaults = { openaiDemoEnabled: false, openaiApiKey: "", openaiModel: MODELS.defaultText, openaiModelAdv: "", activeView: "dashboard", gradeBand: "6-8", explanationStyle: "Balanced", mathMode: "help", mathAnswerGate: true, mathParentPin: "", tutorMode: "read", tutorExplainDepth: "standard", tutorPlaybackRate: 1, studentVoice: "", ...localDefaults };
+    const defaults = { openaiDemoEnabled: false, openaiApiKey: "", openaiModel: MODELS.defaultText, openaiModelAdv: "", activeView: "dashboard", gradeBand: "6-8", explanationStyle: "Balanced", mathMode: "help", mathAnswerGate: true, mathParentPin: "", tutorMode: "read", tutorLessonMinutes: 5, tutorPlaybackRate: 1, studentVoice: "", ...localDefaults };
     if (extensionApi?.storage?.local) {
       extensionApi.storage.local.get(defaults, data => {
         resolve({
@@ -738,9 +849,90 @@ function saveSettings(values) {
 
 let activityStorageKey = "kiddiegptActivity:guest";
 let learningOwner = "";
+let learningController = new AbortController();
+let regionCaptureRequest = "";
 function currentLearningOwner() {
   return portalSession?.email && portalSession?.childId
     ? JSON.stringify([portalSession.email.toLowerCase(), portalSession.childId]) : "";
+}
+
+function resetLearningTools() {
+  learningController.abort();
+  learningController = new AbortController();
+  regionCaptureRequest = "";
+  selectedPdfFile = selectedExplainFile = selectedExplainCapture = selectedTutorCapture = null;
+  currentSourceText = currentSourceKey = currentSourceLabel = "";
+  currentStudyPack = lastStudyPack = null;
+  missionQuizSets = [];
+  missionCardSets = [];
+  Object.assign(missionQuizState, { answers: {}, submitted: false, setNumber: 1 });
+  Object.assign(missionCardsState, { index: 0, flipped: false, helpOpen: false, helpText: "", setNumber: 1 });
+  resetMissionReading();
+  stopMissionProgress();
+  setPdfBusy(false);
+  showMissionStep("study");
+  setUploadCollapsed(false);
+  renderMissionCards();
+  renderMissionQuiz();
+  hideMissionFollowup();
+  resetFollowupCount("mission");
+  resetFollowupCount("explain");
+  for (const id of ["missionOverview", "explainFollowupPanel", "explainFollowupAnswer", "missionFollowupAnswer", "mathCorrectPanel"]) {
+    const element = document.getElementById(id);
+    if (element) { element.hidden = true; if (id.endsWith("Answer")) element.textContent = ""; }
+  }
+  for (const id of ["pdfFileInput", "readFileInput", "explainFileInput", "mathFileInput", "mathPasteInput", "explainFollowupInput", "missionFollowupInput", "writingInput"]) {
+    const input = document.getElementById(id);
+    if (input) input.value = "";
+  }
+  for (const id of ["parentPinInput", "parentLockPassword", "mathRevealPin", "pinResetCode", "pinResetNew"]) {
+    const field = document.getElementById(id);
+    if (field) field.value = "";
+  }
+  for (const id of ["pdfFileName", "explainFileName", "mathFileName"]) {
+    const node = document.getElementById(id);
+    if (node) node.textContent = "Choose a file or drag & drop it here";
+  }
+  for (const id of ["pdfFileMeta", "screenshotObservation", "tutorTranscript", "tutorChapter", "tutorSourceSummary", "mathQrCode", "mathStepList", "explainUploadStatus", "mathUploadStatus"]) {
+    const node = document.getElementById(id);
+    if (node) node.textContent = "";
+  }
+  setPdfStatus("");
+  setScreenshotStatus("");
+  setTutorStatus("");
+  stopPhoneCapture();
+  stopMathThinking();
+  hideMathNotice();
+  mathPinPromptOpen = false;
+  resetPinResetState();
+  updateMathCaptureCard();
+  renderTutorCapture(null);
+  regionCaptureTarget = "explain";
+  renderScreenshot(null);
+  regionCaptureTarget = "math";
+  writingState.review = null;
+  writingState.activeIssue = null;
+  renderWritingEmpty();
+  cancelTutorRequest();
+  resetTutorPlayer();
+  tutorSentences = [];
+  tutorSentenceBounds = [];
+  if (tutorAudioUrl) URL.revokeObjectURL(tutorAudioUrl);
+  tutorAudioUrl = "";
+  showTutorPlayer(false);
+  renderTutorFilePill();
+  updateStudyClearButton();
+  renderExplainFilePill();
+  for (const id of ["writingRunButton", "explainButton", "tutorGenerateButton", "mathSolveButton"]) {
+    const button = document.getElementById(id);
+    if (button) button.disabled = false;
+  }
+  const writing = document.getElementById("writingRunButton");
+  if (writing) writing.textContent = writingActions[writingState.action].button;
+  const explain = document.getElementById("explainButton");
+  if (explain) explain.textContent = "Explain";
+  updateMathModeUi();
+  setTutorButtonLabel(tutorMode === "read" ? "Read it aloud" : "Explain it aloud");
 }
 
 async function switchLearningOwner() {
@@ -764,6 +956,7 @@ async function switchLearningOwner() {
   mathCorrectionAttempts.clear();
   selectedMathFile = null;
   selectedMathCapture = null;
+  resetLearningTools();
   await storageSet({ [previousKey]: previousActivity });
   const activity = await loadActivity();
   if (next !== learningOwner) return;
@@ -1095,6 +1288,7 @@ function setSourceBlurb(elementId, tool, source) {
 }
 
 function setToolSource(tool, source) {
+  if (!requireSource(source)) return;
   if (!sourceState[tool]) return;
   // Refuse a source this tool does not offer, rather than half-switching into a
   // pane that does not exist.
@@ -1342,6 +1536,7 @@ function renderMissionCards() {
 }
 
 async function explainMissionCard() {
+  const ownerSignal = learningController.signal;
   const cards = currentStudyPack?.flashcards || [];
   if (!cards.length) return;
   const card = cards[missionCardsState.index] || { term: "Key term", meaning: "A definition will appear after generating cards." };
@@ -1350,6 +1545,7 @@ async function explainMissionCard() {
   renderMissionCards();
   try {
     const settings = await getOpenAISettings();
+    if (ownerSignal.aborted) return;
     if (!settings) {
       missionCardsState.helpText = `${card.term}: ${card.meaning} Memory trick: connect the word to one short picture in your mind.`;
       renderMissionCards();
@@ -1357,11 +1553,14 @@ async function explainMissionCard() {
     }
     const result = await callOpenAIJson({
       settings,
+      operation: "mission-card-help",
       instructions: "You are KiddieGPT Flashcard Helper for K-8 students. Explain one flashcard briefly." + explanationStyleNote(settings) + " Return only valid JSON.",
       text: `Term: ${card.term}\nMeaning: ${card.meaning}\nReturn JSON with simple string, example string, memoryTrick string. Keep each under 18 words.`
     });
+    if (ownerSignal.aborted) return;
     missionCardsState.helpText = `${result.simple || card.meaning} Example: ${result.example || "Use it in one sentence from class."} Memory trick: ${result.memoryTrick || "Picture the idea clearly."}`;
   } catch (error) {
+    if (ownerSignal.aborted) return;
     console.warn("Card explanation failed", error);
     missionCardsState.helpText = `${card.term}: ${card.meaning} Try making your own example sentence.`;
   }
@@ -1373,8 +1572,10 @@ function getMissionQuizQuestions() {
 }
 
 async function generateMoreMissionQuiz() {
+  const ownerSignal = learningController.signal;
   if (!currentStudyPack || missionQuizSets.length >= missionMaxSets) return;
   const settings = await getOpenAISettings();
+  if (ownerSignal.aborted) return;
   if (!settings) {
     setPdfStatus("Add your OpenAI key in Settings to make new questions.", "warn");
     return;
@@ -1388,9 +1589,11 @@ async function generateMoreMissionQuiz() {
     const existing = (currentStudyPack.quiz || []).map(item => item.question).join(" | ").slice(0, 800);
     const result = await callOpenAIJson({
       settings,
+      operation: "mission-quiz",
       instructions: "You are KiddieGPT quiz maker for K-8 students. Make fresh multiple-choice questions from the study material only, never general knowledge. Return only valid JSON.",
       text: `Study material:\n${getCurrentStudyPackText()}\nMake 12 NEW multiple-choice questions about this material for a grade ${settings.gradeBand || "6-8"} student. Do not repeat these earlier questions: ${existing}. Return JSON with a quiz array of 12 objects: question string, choices array of 4 strings, answer string (must exactly match one choice).`
     });
+    if (ownerSignal.aborted) return;
     const quiz = (Array.isArray(result.quiz) ? result.quiz : []).filter(item => item?.question && Array.isArray(item.choices) && item.answer).slice(0, 15);
     if (!quiz.length) throw new Error("No new questions were returned.");
     missionQuizSets.push(quiz);
@@ -1400,6 +1603,7 @@ async function generateMoreMissionQuiz() {
     missionQuizState.setNumber = missionQuizSets.length;
     renderMissionQuiz();
   } catch (error) {
+    if (ownerSignal.aborted) return;
     console.warn("New quiz failed", error);
     if (button) {
       button.disabled = false;
@@ -1410,8 +1614,10 @@ async function generateMoreMissionQuiz() {
 }
 
 async function generateMoreMissionFlashcards() {
+  const ownerSignal = learningController.signal;
   if (!currentStudyPack || missionCardSets.length >= missionMaxSets) return;
   const settings = await getOpenAISettings();
+  if (ownerSignal.aborted) return;
   if (!settings) {
     setPdfStatus("Add your OpenAI key in Settings to make new cards.", "warn");
     return;
@@ -1425,9 +1631,11 @@ async function generateMoreMissionFlashcards() {
     const existing = (currentStudyPack.flashcards || []).map(card => card.term).join(", ").slice(0, 400);
     const result = await callOpenAIJson({
       settings,
+      operation: "mission-cards",
       instructions: "You are KiddieGPT flashcard maker for K-8 students. Make fresh flashcards from the study material only, never general knowledge. Return only valid JSON.",
       text: `Study material:\n${getCurrentStudyPackText()}\nMake 10 NEW flashcards about this material for a grade ${settings.gradeBand || "6-8"} student. Focus on different terms than these: ${existing}. Return JSON with a flashcards array of 10 objects: term string, meaning string.`
     });
+    if (ownerSignal.aborted) return;
     const cards = (Array.isArray(result.flashcards) ? result.flashcards : []).filter(card => card?.term && card?.meaning).slice(0, 12);
     if (!cards.length) throw new Error("No new cards were returned.");
     missionCardSets.push(cards);
@@ -1439,6 +1647,7 @@ async function generateMoreMissionFlashcards() {
     missionCardsState.setNumber = missionCardSets.length;
     renderMissionCards();
   } catch (error) {
+    if (ownerSignal.aborted) return;
     console.warn("New cards failed", error);
     if (button) {
       button.disabled = false;
@@ -1520,6 +1729,12 @@ function renderScreenshot(src) {
   const observation = document.getElementById("screenshotObservation");
   if (!preview || !observation) return;
   selectedExplainCapture = src;
+  if (!src) {
+    preview.classList.remove("captured", "selecting", "upload-error");
+    preview.innerHTML = '<span class="math-capture-icon">▧</span><div><b>Capture part of this page</b><small>Choose the area you want explained.</small></div>';
+    observation.textContent = "";
+    return;
+  }
 
   if (preview.classList.contains("explain-input-box")) {
     preview.classList.remove("selecting");
@@ -1647,16 +1862,25 @@ async function testOpenAIKey() {
 }
 
 const PORTAL_ERROR_MESSAGES = {
+  otp_route_unavailable: "Sign-in is unavailable on this portal. Make sure the portal and extension are both up to date, then try again.",
+  source_disabled: "Ask your parent to enable this source.",
   cap_reached: "You've reached today's KiddieGPT limit. It resets tomorrow.",
   subscription_inactive: "This KiddieGPT plan isn't active. Manage the subscription in the parent portal.",
   parental_consent_required: "Ask your parent to record consent in the parent portal before using learning tools.",
   voice_disabled: "Tutor voice is turned off for this account.",
+  voice_model_unavailable: "The selected Tutor voice model is unavailable. Ask a grown-up to check the voice model in AI controls.",
+  voice_provider_unavailable: "Tutor voice is unavailable right now. Please try again shortly.",
+  voice_busy: "Tutor voice is busy. Wait a moment and try again.",
+  voice_timeout: "Tutor voice took too long. Try a shorter passage.",
+  voice_incomplete: "Tutor voice couldn't finish the recording. Try a shorter passage.",
   ai_not_configured: "KiddieGPT AI isn't set up yet. Please try again later.",
   input_too_large: "That problem is too large to process at once. Capture or upload one problem at a time.",
   auth_required: "Please sign in again to keep using KiddieGPT.",
   openai_error: "The tutor had trouble responding. Please try again.",
   openai_unreachable: "Couldn't reach the tutor. Check your connection and try again.",
   content_blocked: "That can't be shown here. Try asking about your schoolwork in a different way.",
+  answer_locked: "KiddieGPT can give you a hint, but the full answer is locked.",
+  invalid_learning_operation: "Update KiddieGPT to use this learning tool.",
   // Distinct from content_blocked on purpose: the content was never judged, so
   // telling a student to "ask differently" would be wrong and unactionable.
   safety_unavailable: "The safety check isn't available right now. Please try again in a moment.",
@@ -1734,12 +1958,14 @@ function friendlyError(error) {
 // null so existing callers fall back to their offline/degraded behaviour. Local
 // preferences (gradeBand, voice, etc.) are carried through unchanged.
 async function getOpenAISettings() {
+  const learningSignal = learningController.signal;
   const settings = await getSettings();
+  if (learningSignal.aborted) return null;
   if (!portalToken || !portalSession?.entitled) {
     showPortalGateForTool();
     return null;
   }
-  return { ...settings, portal: true };
+  return { ...settings, portal: true, learningSignal, learningOwner };
 }
 
 // Resolve the TTS model client-side ONLY for the test-mode direct call and for
@@ -1749,21 +1975,28 @@ function resolveSpeechModel() {
 }
 
 async function callOpenAISpeech({ settings, text, voice, gradeBand = "6-8", mode = "read", signal }) {
+  const ownerSignal = settings.learningSignal;
+  const requestToken = portalToken;
+  ownerSignal?.throwIfAborted();
+  if (!requireSource(currentSourceKind())) throw new PortalError("source_disabled", 403);
   // All AI goes through the portal proxy so usage/tokens are recorded and the
   // OpenAI key stays server-side.
   // Screen what will be spoken aloud before generating audio.
-  if (await moderateFlagged(settings, text)) throw new PortalError("content_blocked", 200);
   // Single voice-resolution point: student's choice if still admin-approved, else default.
   const useVoice = resolveVoice(voice);
   const speechMode = mode === "explain" ? "explain" : "read";
   // Test mode: call OpenAI TTS directly with the local dev key (no portal backend).
-  // Here (and only here) we apply a local model + spoken style mirror.
+  // This local key path uses the legacy Speech API. Realtime runs on the portal.
   if (portalToken === OTP_TEST_TOKEN && settings?.openaiApiKey) {
+    if (await moderateFlagged(settings, text)) throw new PortalError("content_blocked", 200);
     const direct = await fetch("https://api.openai.com/v1/audio/speech", {
       method: "POST",
       signal,
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${settings.openaiApiKey}` },
-      body: JSON.stringify({ model: resolveSpeechModel(), voice: useVoice, input: text, instructions: TutorVoice.speechStyleFor(speechMode, gradeBand), response_format: "mp3" })
+      body: JSON.stringify({
+        model: TutorVoice.speechFormatForModel(resolveSpeechModel()) === "mp3" ? resolveSpeechModel() : TutorVoice.DEFAULT_SPEECH_MODEL,
+        voice: useVoice, input: text, instructions: TutorVoice.speechStyleFor(speechMode, gradeBand), response_format: "mp3"
+      })
     });
     if (!direct.ok) {
       const detail = await direct.json().catch(() => ({}));
@@ -1783,14 +2016,18 @@ async function callOpenAISpeech({ settings, text, voice, gradeBand = "6-8", mode
     },
     body: JSON.stringify({
       text,
+      sourceKind: currentSourceKind(),
       voice: useVoice,
       gradeBand,
       mode: speechMode,
-      childId: portalSession?.childId || undefined,
-      estSeconds: Math.ceil(String(text || "").length / 14)
+      childId: portalSession?.childId || undefined
     })
   });
-  if (response.status === 401) { await portalSignOut(); throw new PortalError("auth_required", 401); }
+  ownerSignal?.throwIfAborted();
+  if (response.status === 401) {
+    if (requestToken === portalToken) await portalSignOut();
+    throw new PortalError("auth_required", 401);
+  }
   if (!response.ok) {
     const detail = await response.json().catch(() => ({}));
     const code = detail.error || "openai_error";
@@ -1851,10 +2088,15 @@ function explanationStyleNote(settings) {
   return EXPLANATION_STYLE_NOTE[settings?.explanationStyle] || "";
 }
 
-async function callOpenAIJson({ settings, instructions, text, parts = [], tool, timeoutMs = 90000, moderate = true, model, advanced = false, gradeBand, explainDepth, maxOutputTokens = MAX_OUTPUT_TOKENS, signal }) {
+async function callOpenAIJson({ settings, instructions, text, parts = [], operation, sourceKind = currentSourceKind(), timeoutMs = 90000, moderate = true, model, advanced = false, gradeBand, explainDepth, chapterWords, maxOutputTokens = MAX_OUTPUT_TOKENS, signal }) {
+  if (!requireSource(sourceKind)) throw new PortalError("source_disabled", 403);
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
   const abortRequest = () => controller.abort();
+  const ownerSignal = settings.learningSignal;
+  const requestToken = portalToken;
+  ownerSignal?.addEventListener("abort", abortRequest, { once: true });
+  if (ownerSignal?.aborted) abortRequest();
   if (signal?.aborted) abortRequest();
   else signal?.addEventListener("abort", abortRequest, { once: true });
   const requestSignal = controller.signal;
@@ -1891,7 +2133,8 @@ async function callOpenAIJson({ settings, instructions, text, parts = [], tool, 
       ...(portalToken ? { Authorization: `Bearer ${portalToken}` } : {})
     },
     body: JSON.stringify({
-      tool: tool || toolForCurrentView(),
+      operation,
+      sourceKind,
       childId: portalSession?.childId || undefined,
       model: useModel,       // dev/back-compat hint; the portal's Admin config is authoritative
       advanced: advanced || undefined, // true -> portal uses the "OpenAI model (Adv)" setting
@@ -1899,13 +2142,17 @@ async function callOpenAIJson({ settings, instructions, text, parts = [], tool, 
       // to the effective cap server-side (ignored by non-tutor tools).
       gradeBand: gradeBand || undefined,
       explainDepth: explainDepth || undefined,
-      instructions,
+      chapterWords,
       ...(maxOutputTokens ? { max_output_tokens: maxOutputTokens } : {}),
       input: [{ role: "user", content }]
     })
   });
   const data = await response.json().catch(() => ({}));
-  if (response.status === 401) { await portalSignOut(); throw new PortalError("auth_required", 401); }
+  requestSignal.throwIfAborted();
+  if (response.status === 401) {
+    if (requestToken === portalToken) await portalSignOut();
+    throw new PortalError("auth_required", 401);
+  }
   if (!response.ok) {
     const code = data.error || "openai_error";
     if (code === "subscription_inactive") markSubscriptionInactive();
@@ -1919,13 +2166,11 @@ async function callOpenAIJson({ settings, instructions, text, parts = [], tool, 
   if (data.kg_truncated) throw new PortalError("response_truncated", 200, data);
   const outputText = extractOutputText(data);
   // Screen the model's response before the student ever sees it.
-  if (moderate && await moderateFlagged(settings, outputText)) {
-    throw new PortalError("content_blocked", 200);
-  }
   return parseOpenAIJson(outputText);
   } finally {
     clearTimeout(timeoutId);
     signal?.removeEventListener("abort", abortRequest);
+    ownerSignal?.removeEventListener("abort", abortRequest);
   }
 }
 
@@ -1996,6 +2241,7 @@ const PLAN_BANNERS = {
 };
 
 function renderPlanBanner() {
+  renderSourcePermissions();
   renderStudentGoals();
   const el = document.getElementById("planBanner");
   if (!el) return;
@@ -2140,7 +2386,7 @@ async function loadAuthConfig() {
 // Password sign-in. The portal keeps the domain allowlist and the rate limit;
 // this only carries the credentials over and stores the token it returns.
 async function passwordSignIn(email, password) {
-  const res = await fetch(`${portalBaseUrl()}/api/auth/login`, {
+  const res = await fetch(`${portalBaseUrl()}/api/auth/student/login`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ email, password, role: "parent" })
@@ -2273,8 +2519,8 @@ function renderPortalGate(mode, message) {
         await requestOtp(email);
         renderPortalGate("login", "");
       } catch (error) {
-        // Unknown email: send them to sign-up instead of a dead-end code screen.
-        if (error?.code === "no_account" || error?.status === 404) {
+        // Only the account lookup can confirm a missing account, not a missing route.
+        if (error?.code === "no_account") {
           status.textContent = "We couldn't find a KiddieGPT account for that email. Opening sign-up so you can create one…";
           openSignupTab(email);
           return;
@@ -2384,7 +2630,7 @@ async function bootstrapPortal() {
   }
   renderPortalState();
   // The session may customize deepDiveBands — reflect it in the depth toggle.
-  updateTutorDepthUi();
+  updateTutorLengthUi();
 }
 
 function getCurrentStudyPackText() {
@@ -2436,6 +2682,7 @@ function renderTutorFilePill() {
 }
 
 async function updateTutorSourceSummary() {
+  const ownerSignal = learningController.signal;
   const title = document.getElementById("tutorSourceTitle");
   const copy = document.getElementById("tutorSourceCopy");
   const summary = document.getElementById("tutorSourceSummary");
@@ -2458,6 +2705,7 @@ async function updateTutorSourceSummary() {
   summary.innerHTML = `<i class="tutor-src-icon">◷</i><div><b>Reading the active tab…</b><small>Checking the page you have open.</small></div>`;
   try {
     const context = await getActiveTabContext();
+    if (ownerSignal.aborted) return;
     if (!context.usable) {
       summary.innerHTML = `<i class="tutor-src-icon">!</i><div><b>Can't read this tab</b><small>${escapeHtml(activeTabIssueMessage(context.reason))}</small></div>`;
       return;
@@ -2465,6 +2713,7 @@ async function updateTutorSourceSummary() {
     const snippet = (context.text || "").slice(0, 150).trim();
     summary.innerHTML = `<i class="tutor-src-icon">▤</i><div><b>${escapeHtml(context.title || "Active tab")}</b><small>${escapeHtml(snippet ? snippet + "…" : "KiddieGPT will read the page text.")}</small></div>`;
   } catch {
+    if (ownerSignal.aborted) return;
     summary.innerHTML = `<i class="tutor-src-icon">▤</i><div><b>Active tab</b><small>KiddieGPT will read the page text when you generate.</small></div>`;
   }
 }
@@ -2489,15 +2738,19 @@ const TUTOR_MODE_BLURBS = {
 };
 
 function setTutorMode(mode) {
-  // The internal names stay "read" and "explain". Only what a student reads
-  // changed -- renaming the mode would reach the portal's explainDepth
-  // parameter and the narration clamp for no user-visible gain.
+  const previous = tutorMode;
   tutorMode = mode === "explain" ? "explain" : "read";
   // Read along is the source's own words sent to speech, so it cannot work at
   // all with tutor voice switched off. Teach me still can, as text -- losing
   // voice should cost narration, not the whole tool.
   const voiceOn = tutorVoiceAvailable();
   if (!voiceOn && tutorMode === "read") tutorMode = "explain";
+  if (previous !== tutorMode) {
+    cancelTutorRequest();
+    resetTutorPlayer();
+    showTutorPlayer(false);
+    setTutorStatus("");
+  }
   document.querySelectorAll("[data-tutor-mode]").forEach(card => {
     const isRead = card.dataset.tutorMode === "read";
     card.classList.toggle("active", card.dataset.tutorMode === tutorMode);
@@ -2510,7 +2763,7 @@ function setTutorMode(mode) {
   // "Start" rather than the option's name: the name is already on the selected
   // toggle directly above, so repeating it said nothing twice.
   if (button && !button.disabled) setTutorButtonLabel("Start");
-  updateTutorDepthUi(); // depth applies to Teach me only
+  updateTutorLengthUi();
   saveSettings({ tutorMode });
 }
 
@@ -2525,29 +2778,26 @@ function tutorVoiceAvailable() {
   return portalLimits.tutorVoiceEnabled !== false;
 }
 
-// Show the Standard/Deep Dive toggle only for Explain on a deep-dive-eligible
-// band; hide it (and force Standard) for Read mode or K-2 / ineligible bands.
-function updateTutorDepthUi() {
-  const el = document.getElementById("tutorDepth");
-  const band = TutorVoice.normalizeBand(tutorGradeBand);
-  const eligible = TutorVoice.deepDiveAvailable(portalSession, band);
-  if (!eligible) tutorExplainDepth = "standard";
+function updateTutorLengthUi() {
+  const el = document.getElementById("tutorLength");
   if (!el) return;
-  const show = eligible && tutorMode === "explain";
-  el.hidden = !show;
-  el.querySelectorAll("[data-depth]").forEach(btn => btn.classList.toggle("active", btn.dataset.depth === tutorExplainDepth));
+  el.hidden = tutorMode !== "explain";
+  el.querySelectorAll("[data-tutor-minutes]").forEach(button => {
+    button.setAttribute("aria-pressed", String(Number(button.dataset.tutorMinutes) === tutorLessonMinutes));
+  });
 }
 
-function setTutorDepth(depth) {
-  const band = TutorVoice.normalizeBand(tutorGradeBand);
-  if (!TutorVoice.deepDiveAvailable(portalSession, band)) return; // ignore when hidden
-  const d = depth === "deep" ? "deep" : "standard";
-  if (d === tutorExplainDepth) { updateTutorDepthUi(); return; }
-  tutorExplainDepth = d;
-  saveSettings({ tutorExplainDepth: d });
-  updateTutorDepthUi();
-  // Depth changes the lesson — cancel any in-flight request and clear the player.
-  if (tutorController || tutorQueue) { cancelTutorRequest(); resetTutorPlayer(); showTutorPlayer(false); }
+function setTutorLessonMinutes(value) {
+  if (tutorMode !== "explain") return;
+  const minutes = TutorVoice.normalizeLessonMinutes(value);
+  if (minutes === tutorLessonMinutes) return;
+  tutorLessonMinutes = minutes;
+  saveSettings({ tutorLessonMinutes: minutes });
+  cancelTutorRequest();
+  resetTutorPlayer();
+  showTutorPlayer(false);
+  setTutorStatus("");
+  updateTutorLengthUi();
 }
 
 // Cuts to at most `limit` words on a whitespace boundary. Returns the input
@@ -2586,16 +2836,23 @@ async function getSharedFileText(file, settings, { shared = true } = {}) {
   if (shared && currentSourceKey === key && currentSourceText) {
     return { label: currentSourceLabel || file.name, text: currentSourceText };
   }
+  if (fileKindLabel(file) === "Text file") {
+    const text = await file.text();
+    settings.learningSignal?.throwIfAborted();
+    return { label: file.name, text };
+  }
   const fileData = await readStudySourceDataUrl(file);
   const part = getOpenAIStudySourcePart(file, fileData);
   const result = await callOpenAIJson({
     settings,
+    operation: "read-source",
     parts: [part],
     instructions: "You are KiddieGPT. Read the study source and return its readable text so a student can hear it. Return only valid JSON." + UNTRUSTED_CONTENT_GUARD,
     text: `Return JSON with a title string and a text string. text is the main readable passage or notes in the original words, cleaned of page numbers and clutter, up to about 1500 words. Filename: ${file.name}`
   });
   const label = result.title || file.name;
   const text = result.text || "";
+  settings.learningSignal?.throwIfAborted();
   if (shared) {
     currentSourceKey = key;
     currentSourceLabel = label;
@@ -2605,6 +2862,7 @@ async function getSharedFileText(file, settings, { shared = true } = {}) {
 }
 
 async function getTutorReadAloudText() {
+  const ownerSignal = learningController.signal;
   if (tutorSourceMode() === "screenshot") {
     const shot = await getTutorCaptureText();
     return { label: shot.label, text: (shot.text || "").slice(0, toolLimit("tutor", "readChars")),
@@ -2618,6 +2876,7 @@ async function getTutorReadAloudText() {
     return { label: source.label, text: (source.text || "").slice(0, toolLimit("tutor", "readChars")) };
   }
   const context = await getActiveTabContext();
+  ownerSignal.throwIfAborted();
   if (!context.usable) return { label: context.title || "Active tab", text: "", issue: context.reason };
   currentSourceKey = `tab:${context.url}`;
   currentSourceLabel = context.title || "Active tab";
@@ -2634,7 +2893,7 @@ async function getTutorCaptureText() {
   if (!settings) return { label: "Screenshot", text: "" };
   const result = await callOpenAIJson({
     settings,
-    tool: "read",
+    operation: "read-source",
     parts: [{ type: "input_image", image_url: selectedTutorCapture }],
     instructions: "You are KiddieGPT. Read the text in this image exactly as written and return it. Do not summarise, explain, or add anything. Return only valid JSON." + UNTRUSTED_CONTENT_GUARD,
     text: "Return JSON with a title string and a text string. text is the readable text in the image, in reading order, in its original words."
@@ -2768,16 +3027,15 @@ function chunkForTts(text, maxChars = ttsChunkChars) {
   return chunks.length ? chunks : [text.slice(0, maxChars)];
 }
 
-// Long transcripts exceed OpenAI's ~4096-char TTS limit, so synthesize in chunks
-// and stitch the MP3 blobs into one track (one audio element = one read-along).
+// Legacy single-track playback also accepts the portal's Realtime WAV format.
 async function synthesizeTutorSpeech({ settings, text, voice, gradeBand, mode = "read", onProgress }) {
-  const chunks = chunkForTts(text);
+  const chunks = chunkForTts(text, TutorVoice.speechFormatForModel(resolveSpeechModel()) === "wav" ? 1000 : ttsChunkChars);
   const blobs = [];
   for (let i = 0; i < chunks.length; i += 1) {
     onProgress?.(i + 1, chunks.length);
     blobs.push(await callOpenAISpeech({ settings, text: chunks[i], voice, gradeBand, mode }));
   }
-  return new Blob(blobs, { type: "audio/mpeg" });
+  return TutorVoice.combineSpeechBlobs(blobs);
 }
 
 async function generateTutorVoiceLegacy() {
@@ -2818,6 +3076,7 @@ async function generateTutorVoiceLegacy() {
       const words = `up to about ${TutorVoice.effectiveExplainMaxWords(portalSession, gradeBand, "standard")}`;
       const result = await callOpenAIJson({
         settings,
+        operation: "tutor-lesson",
         instructions: `You are KiddieGPT Tutor Mode for a grade ${gradeBand} student. Create a spoken lesson about the source. Sound like a calm, warm teacher, not a textbook. Do not read the source word for word; teach it in your own simple words, section by section.${explanationStyleNote(settings)} Return only valid JSON.${UNTRUSTED_CONTENT_GUARD}`,
         text: `Source: ${source.label}\n${source.text}\nReturn JSON with title string and script string. The script should be ${words} words, walk through the whole source in grade ${gradeBand} language, add a memory trick or two, and end with one recall question. Only make it long if the source has enough to cover; do not pad or repeat.`
       });
@@ -2839,6 +3098,7 @@ async function generateTutorVoiceLegacy() {
     });
     if (tutorAudioUrl) URL.revokeObjectURL(tutorAudioUrl);
     tutorAudioUrl = URL.createObjectURL(blob);
+    tutorDownloadParts = [blob];
     setupTutorPlayback(transcript, title);
     bumpActivity("tutorLessons", 1);
     awardStars(3);
@@ -2931,8 +3191,13 @@ function newTutorRun() {
 // Cancel on: source change, grade-band change, Stop/reset, panel close.
 function cancelTutorRequest() {
   if (tutorController) { try { tutorController.abort(); } catch {} tutorController = null; }
-  tutorActiveIdentity = "";
-  tutorActivePromise = null;
+  tutorLessonSession = null;
+  const button = document.getElementById("tutorGenerateButton");
+  if (button?.disabled) {
+    button.disabled = false;
+    setTutorButtonLabel("Start");
+  }
+  renderTutorChapterNav();
 }
 
 // ---- Telemetry (one compact event per request; never source/transcript text) -
@@ -2944,6 +3209,7 @@ function logTutorTelemetry(event) {
 function resetTutorPlayer() {
   if (tutorQueue) { try { tutorQueue.destroy(); } catch {} tutorQueue = null; }
   tutorSegments = [];
+  tutorDownloadParts = [];
   tutorCurrentSentence = -1;
   const audio = document.getElementById("tutorAudioPlayer");
   if (audio) { try { audio.pause(); } catch {} audio.removeAttribute("src"); try { audio.load(); } catch {} }
@@ -2970,35 +3236,16 @@ async function getTutorSource(mode) {
   return { label: s.label, text: s.text };
 }
 
-// (7) Reuse an existing, grade-matched spoken study explanation when present.
-// Packs are not grade-stamped or given a full spoken lesson today, so this stays
-// dormant (returns null) until pack.gradeBand + a substantive summary exist —
-// wired now so it activates without further Tutor changes.
-function getReusableStudyExplanation(gradeBand) {
-  const pack = currentStudyPack;
-  if (!pack || tutorSourceMode() !== "file") return null;
-  const spoken = String(pack.spokenExplanation || "").trim();
-  if (!spoken || spoken.length < 200) return null;
-  if (!pack.gradeBand || pack.gradeBand !== gradeBand) return null;
-  return { text: spoken, title: pack.title || "Study mission" };
-}
-
-// (3,5,6,8,18) Build the Explain transcript: reuse -> cache -> model (+validate/trim).
-async function buildExplainTranscript({ settings, gradeBand, depth, normalizedSource, label, signal, telemetry }) {
-  const config = TutorVoice.buildLessonConfig(portalSession, gradeBand, depth);
-  const cap = config.targetWords;               // effective, depth-aware cap
+// Generate only the selected chapter, and reuse its transcript on a retry.
+async function buildTutorChapter({ settings, gradeBand, normalizedSource, label, availableMs, signal, telemetry }) {
+  const config = TutorVoice.buildChapterConfig(portalSession, gradeBand, availableMs, normalizedSource);
+  const cap = config.targetWords;
   const lessonModel = settings.openaiModel || MODELS.defaultText;
-  const promptVersion = TutorVoice.TUTOR_VERSIONS.lessonPrompt;
+  const promptVersion = "chapter-v1";
   const cfgVer = TutorVoice.tutorConfigVersion(portalSession);
 
-  const reused = getReusableStudyExplanation(gradeBand);
-  if (reused) {
-    telemetry.transcriptCacheHit = true; // reuse = no model call
-    return { transcript: TutorVoice.trimToWordCeiling(reused.text, cap), title: reused.title || label, lessonModel: null };
-  }
-
-  const key = await TutorVoice.transcriptCacheKey({
-    normalizedSourceText: normalizedSource, gradeBand, tutorMode: "explain", explainDepth: config.depth,
+  const key = `learner-v2:${settings.learningOwner}:` + await TutorVoice.transcriptCacheKey({
+    normalizedSourceText: JSON.stringify([label, cap, normalizedSource]), gradeBand, tutorMode: "chapter",
     lessonPromptVersion: promptVersion, lessonModel, tutorConfigVersion: cfgVer
   });
   const cached = await idbGet(TUTOR_STORE_TRANSCRIPTS, key);
@@ -3012,9 +3259,9 @@ async function buildExplainTranscript({ settings, gradeBand, depth, normalizedSo
     if (signal.aborted) return null;
     const result = await callOpenAIJson({
       settings,
-      tool: "tutor",            // portal enforces the narration cap for the tutor tool
-      gradeBand,
-      explainDepth: config.depth, // portal clamps to the same effective cap
+      operation: "tutor-chapter",
+      signal,
+      chapterWords: cap,
       model: lessonModel,
       instructions: TutorVoice.LESSON_SYSTEM_INSTRUCTION + UNTRUSTED_CONTENT_GUARD + (attempt ? " The previous draft was rejected: be concise, no tables, include one recall question." : ""),
       text: TutorVoice.buildLessonUserPayload(label, normalizedSource.slice(0, toolLimit("tutor", "sourceChars")), config)
@@ -3027,7 +3274,7 @@ async function buildExplainTranscript({ settings, gradeBand, depth, normalizedSo
   if (!transcript) return null;
   transcript = TutorVoice.trimToWordCeiling(transcript, cap); // (3) sentence-boundary cap
   await idbPut(TUTOR_STORE_TRANSCRIPTS, key, {
-    sourceHash: key, gradeBand, mode: "explain", depth: config.depth, transcript, title,
+    sourceHash: key, gradeBand, mode: "chapter", transcript, title,
     lessonModel, promptVersion, tutorConfigVersion: cfgVer, createdAt: Date.now()
   });
   return { transcript, title, lessonModel };
@@ -3039,13 +3286,15 @@ function estSegmentDurationMs(text) {
 
 // (6,9,11,16) Semantic chunk -> per-segment audio cache -> ordered segment list.
 async function synthesizeSegmentsV2({ settings, transcript, voice, gradeBand, mode, speechModel, styleVersion, signal, telemetry, t0 }) {
-  const chunks = TutorVoice.semanticChunk(transcript);
+  const audioFormat = TutorVoice.speechFormatForModel(speechModel);
+  const chunks = TutorVoice.semanticChunk(transcript, audioFormat === "wav" ? { hardLimit: 1000 } : undefined);
   telemetry.audioSegmentCount = chunks.length;
   if (!chunks.length) return { segments: [] };
 
   // (6) Whole-transcript audio manifest: full reuse when every segment is cached.
-  const manifestKey = await TutorVoice.audioCacheKey({
-    normalizedTranscript: transcript, voice, speechModel, speechStyleVersion: styleVersion, audioFormat: AUDIO_FORMAT
+  const cachePrefix = `learner-v2:${settings.learningOwner}:${gradeBand}:${mode}:`;
+  const manifestKey = cachePrefix + await TutorVoice.audioCacheKey({
+    normalizedTranscript: transcript, voice, speechModel, speechStyleVersion: styleVersion, audioFormat
   });
   const manifest = await idbGet(TUTOR_STORE_MANIFESTS, manifestKey);
   if (manifest && Array.isArray(manifest.segKeys) && manifest.segKeys.length === chunks.length) {
@@ -3072,8 +3321,8 @@ async function synthesizeSegmentsV2({ settings, transcript, voice, gradeBand, mo
     if (signal.aborted) return null;
     setTutorStatus(chunks.length > 1 ? `Making audio… (part ${i + 1} of ${chunks.length})` : "Generating the tutor voice…", "blue");
     const chunk = chunks[i];
-    const segKey = await TutorVoice.segmentCacheKey({
-      normalizedChunkText: chunk, voice, speechModel, speechStyleVersion: styleVersion, audioFormat: AUDIO_FORMAT
+    const segKey = cachePrefix + await TutorVoice.segmentCacheKey({
+      normalizedChunkText: chunk, voice, speechModel, speechStyleVersion: styleVersion, audioFormat
     });
     segKeys.push(segKey);
     let entry = await idbGet(TUTOR_STORE_SEGMENTS, segKey);
@@ -3083,8 +3332,9 @@ async function synthesizeSegmentsV2({ settings, transcript, voice, gradeBand, mo
       telemetry.segmentCacheMisses += 1;
       const blob = await callOpenAISpeech({ settings, text: chunk, voice, gradeBand, mode, signal });
       if (signal.aborted) return null;
-      entry = { blob, durationMs: estSegmentDurationMs(chunk), createdAt: Date.now() };
-      await idbPut(TUTOR_STORE_SEGMENTS, segKey, entry);
+      const actualFormat = TutorVoice.speechBlobFormat(blob);
+      entry = { blob, durationMs: actualFormat === "wav" ? (blob.size - 44) / 48 : estSegmentDurationMs(chunk), createdAt: Date.now() };
+      if (actualFormat === audioFormat) await idbPut(TUTOR_STORE_SEGMENTS, segKey, entry);
     }
     if (!firstAudioLogged) { telemetry.timeToFirstAudioMs = Math.round(performance.now() - t0); firstAudioLogged = true; }
     segments.push({ id: i, text: chunk, blob: entry.blob, durationMs: entry.durationMs || estSegmentDurationMs(chunk) });
@@ -3096,6 +3346,7 @@ async function synthesizeSegmentsV2({ settings, transcript, voice, gradeBand, mo
 // ---- Queued playback + segment-timed highlighting (10, 12) -------------------
 function startTutorQueue(segments, title) {
   resetTutorPlayer();
+  tutorDownloadParts = segments.map(segment => segment.blob);
   const audio = document.getElementById("tutorAudioPlayer");
   tutorSegments = segments.map(s => ({ id: s.id, text: s.text, durationMs: s.durationMs }));
   tutorQueue = new TutorVoice.TutorAudioQueue({
@@ -3111,9 +3362,75 @@ function startTutorQueue(segments, title) {
   const chapter = document.getElementById("tutorChapter");
   if (chapter) chapter.textContent = title || "";
   renderTutorSegments();
+  renderTutorChapterNav();
   showTutorPlayer(true);
   updateTutorPlayButton(false);
   updateTutorTime();
+}
+
+function tutorLessonHasMore(session) {
+  return session.ready.length < session.sources.length && session.minutes * 60000 - session.generatedMs >= 20000;
+}
+
+function renderTutorChapterNav() {
+  const nav = document.getElementById("tutorChapterNav");
+  if (!nav) return;
+  const session = tutorLessonSession;
+  nav.hidden = !session?.ready.length || session.sources.length < 2;
+  if (nav.hidden) return;
+  const count = document.getElementById("tutorChapterCount");
+  const previous = document.getElementById("tutorPreviousChapter");
+  const next = document.getElementById("tutorNextChapter");
+  const hasSavedNext = Boolean(session.ready[session.index + 1]);
+  if (count) count.textContent = `Chapter ${session.index + 1}`;
+  if (previous) {
+    previous.hidden = session.index === 0;
+    previous.disabled = session.pending;
+  }
+  if (next) {
+    next.hidden = !hasSavedNext && !tutorLessonHasMore(session);
+    next.disabled = session.pending;
+    next.textContent = session.pending ? "Getting chapter ready" : hasSavedNext ? "Next chapter" : "Keep listening";
+  }
+}
+
+function showTutorLessonChapter(session, index) {
+  if (session !== tutorLessonSession || !session.ready[index]) return;
+  session.index = index;
+  const { segments, title } = session.ready[index];
+  startTutorQueue(segments, title);
+}
+
+function openNextTutorChapter() {
+  const session = tutorLessonSession;
+  if (!session || session.pending) return;
+  const index = session.index + 1;
+  if (session.ready[index]) return showTutorLessonChapter(session, index);
+  if (tutorLessonHasMore(session)) return generateTutorVoiceV2(session);
+}
+
+async function downloadTutorAudio() {
+  const parts = tutorDownloadParts;
+  if (!parts.length) return;
+  const button = document.getElementById("tutorDownloadButton");
+  if (button) button.disabled = true;
+  try {
+    const blob = await TutorVoice.combineSpeechBlobs(parts);
+    if (tutorDownloadParts !== parts) return;
+    const title = (document.getElementById("tutorChapter")?.textContent || "").trim();
+    const name = title.replace(/[^\p{L}\p{N} _-]+/gu, "").slice(0, 80).trim() || "KiddieGPT lesson";
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    const part = tutorLessonSession?.sources.length > 1 ? ` - Chapter ${tutorLessonSession.index + 1}` : "";
+    link.download = `${name}${part}.${TutorVoice.speechBlobFormat(blob)}`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  } catch {
+    if (tutorDownloadParts === parts) setTutorStatus("Couldn't save that recording. Try generating it again.", "warn");
+  } finally {
+    if (button) button.disabled = false;
+  }
 }
 
 function renderTutorSegments() {
@@ -3170,83 +3487,99 @@ function generateTutorVoice() {
   return TUTOR_VOICE_V2 ? generateTutorVoiceV2() : generateTutorVoiceLegacy();
 }
 
-async function generateTutorVoiceV2() {
+async function generateTutorVoiceV2(lesson = null) {
   const button = document.getElementById("tutorGenerateButton");
+  if (button?.disabled || (lesson && (lesson !== tutorLessonSession || lesson.pending || !tutorLessonHasMore(lesson)))) return;
   const setBusy = (busy, label) => { if (!button) return; button.disabled = busy; setTutorButtonLabel(label); };
   const mode = tutorMode;
+  const initial = !lesson;
   const t0 = performance.now();
   const telemetry = {
-    mode, gradeBand: "", explainDepth: "standard", lessonModel: null, speechModel: resolveSpeechModel(),
-    sourceCharacterCount: 0, transcriptWordCount: 0, transcriptCacheHit: false, audioCacheHit: false,
-    segmentCacheHits: 0, segmentCacheMisses: 0, audioSegmentCount: 0,
-    generationLatencyMs: 0, timeToFirstAudioMs: 0, canceled: false, failed: false
+    mode, gradeBand: "", lessonMinutes: mode === "explain" ? tutorLessonMinutes : null, chapter: 0,
+    lessonModel: null, speechModel: resolveSpeechModel(), sourceCharacterCount: 0, transcriptWordCount: 0,
+    transcriptCacheHit: false, audioCacheHit: false, segmentCacheHits: 0, segmentCacheMisses: 0,
+    audioSegmentCount: 0, generationLatencyMs: 0, timeToFirstAudioMs: 0, canceled: false, failed: false
   };
 
-  setBusy(true, mode === "read" ? "Getting text…" : "Writing lesson…");
-  setTutorStatus(mode === "read" ? "Getting the passage ready…" : "Writing the lesson…", "blue");
+  if (initial) {
+    tutorLessonSession = null;
+    resetTutorPlayer();
+    showTutorPlayer(false);
+  } else {
+    lesson.pending = true;
+  }
+  renderTutorChapterNav();
+  setBusy(true, mode === "read" ? "Getting text..." : "Writing lesson...");
+  setTutorStatus(mode === "read" ? "Getting the passage ready..." : "Writing the lesson...", "blue");
   const controller = newTutorRun();
   const signal = controller.signal;
   try {
     const settings = await getOpenAISettings();
-    if (!settings) { setTutorStatus("Add your OpenAI key in Settings to generate the tutor voice.", "warn"); return; }
+    if (signal.aborted) return;
+    if (!settings) { setTutorStatus("Sign in to generate a lesson.", "warn"); return; }
     const gradeBand = TutorVoice.normalizeBand(settings.gradeBand || "6-8");
     const voice = resolveVoice(settings.studentVoice);
     tutorGradeBand = gradeBand;
-    // Depth applies to Explain only, and only where Deep Dive is allowed.
-    const depth = mode === "explain"
-      ? TutorVoice.resolveExplainDepth(portalSession, gradeBand, settings.tutorExplainDepth || tutorExplainDepth)
-      : "standard";
     telemetry.gradeBand = gradeBand;
-    telemetry.explainDepth = depth;
 
-    const rawSource = await getTutorSource(mode);
-    if (signal.aborted) { telemetry.canceled = true; return; }
-    if (rawSource.blocked) { setTutorStatus(rawSource.message, "warn"); return; }
-    const normalizedSource = TutorVoice.normalizeSource(rawSource.text || "");
-    telemetry.sourceCharacterCount = normalizedSource.length;
-    if (!normalizedSource || normalizedSource.trim().length < 4) {
-      setTutorStatus("Couldn't find readable text to use. Try another page or file.", "warn"); return;
-    }
-
-    // (16) Duplicate-request protection.
-    const identity = await TutorVoice.requestIdentity({
-      mode, normalizedSourceText: normalizedSource, gradeBand, explainDepth: depth, voice,
-      lessonPromptVersion: TutorVoice.TUTOR_VERSIONS.lessonPrompt,
-      speechStyleVersion: TutorVoice.speechStyleVersion(portalSession),
-      tutorConfigVersion: TutorVoice.tutorConfigVersion(portalSession)
-    });
-    if (tutorActiveIdentity && tutorActiveIdentity === identity) {
-      setTutorStatus("Already working on this one — one moment…", "blue"); return;
-    }
-    tutorActiveIdentity = identity;
-
-    let transcript = "", title = rawSource.label;
-    if (mode === "explain") {
-      const built = await buildExplainTranscript({ settings, gradeBand, depth, normalizedSource, label: rawSource.label, signal, telemetry });
+    let source = "", title = lesson?.label || "";
+    if (initial) {
+      const rawSource = await getTutorSource(mode);
       if (signal.aborted) { telemetry.canceled = true; return; }
-      if (!built || !built.transcript) { setTutorStatus("Couldn't write a lesson from that source. Try another page.", "warn"); return; }
+      if (rawSource.blocked) { setTutorStatus(rawSource.message, "warn"); return; }
+      title = rawSource.label;
+      source = TutorVoice.normalizeSource(rawSource.text || "");
+      if (source.length < 4) {
+        setTutorStatus("Couldn't find readable text to use. Try another page.", "warn"); return;
+      }
+      if (mode === "explain") {
+        const minutes = tutorLessonMinutes;
+        const sources = TutorVoice.planTutorChapters(source.slice(0, toolLimit("tutor", "sourceChars")), minutes);
+        lesson = { label: title, minutes, sources, ready: [], index: 0, generatedMs: 0, pending: true };
+        tutorLessonSession = lesson;
+      }
+    }
+
+    let transcript;
+    if (lesson) {
+      const index = lesson.ready.length;
+      const chapterSource = lesson.sources[index];
+      if (!chapterSource) return;
+      telemetry.chapter = index + 1;
+      telemetry.sourceCharacterCount = chapterSource.length;
+      const availableMs = Math.min(5 * 60000, lesson.minutes * 60000 - lesson.generatedMs);
+      const built = await buildTutorChapter({ settings, gradeBand, normalizedSource: chapterSource, label: title, availableMs, signal, telemetry });
+      if (signal.aborted) { telemetry.canceled = true; return; }
+      if (!built?.transcript) { setTutorStatus("Couldn't write a lesson from that source. Try another page.", "warn"); return; }
       transcript = built.transcript;
-      title = built.title || rawSource.label;
+      title = built.title || title;
       telemetry.lessonModel = built.lessonModel;
     } else {
-      // (14) Read Aloud = lowest-cost path: no lesson model, source verbatim.
-      transcript = normalizedSource.slice(0, toolLimit("tutor", "readChars"));
+      transcript = source.slice(0, toolLimit("tutor", "readChars"));
+      telemetry.sourceCharacterCount = transcript.length;
     }
     telemetry.transcriptWordCount = TutorVoice.countWords(transcript);
 
-    setBusy(true, "Making audio…");
-    const normalizedTranscript = TutorVoice.normalizeSource(transcript);
-    const speechModel = resolveSpeechModel();
-    const styleVersion = TutorVoice.speechStyleVersion(portalSession);
+    setBusy(true, "Making audio...");
     const synth = await synthesizeSegmentsV2({
-      settings, transcript: normalizedTranscript, voice, gradeBand, mode, speechModel, styleVersion, signal, telemetry, t0
+      settings, transcript: TutorVoice.normalizeSource(transcript), voice, gradeBand, mode,
+      speechModel: resolveSpeechModel(), styleVersion: TutorVoice.speechStyleVersion(portalSession), signal, telemetry, t0
     });
     if (signal.aborted) { telemetry.canceled = true; return; }
-    if (!synth || !synth.segments.length) { setTutorStatus("Could not generate audio. Please try again.", "warn"); return; }
+    if (!synth?.segments.length) { setTutorStatus("Could not generate audio. Please try again.", "warn"); return; }
 
-    startTutorQueue(synth.segments, title);
-    bumpActivity("tutorLessons", 1);
-    awardStars(3);
+    if (lesson) {
+      if (lesson !== tutorLessonSession) return;
+      lesson.ready.push({ segments: synth.segments, title });
+      lesson.generatedMs += synth.segments.reduce((sum, segment) => sum + segment.durationMs, 0);
+      showTutorLessonChapter(lesson, lesson.ready.length - 1);
+    } else {
+      startTutorQueue(synth.segments, title);
+    }
+    if (initial) {
+      bumpActivity("tutorLessons", 1);
+      awardStars(3);
+    }
     setTutorStatus(mode === "read" ? "Press play and follow along." : "Press play to hear the lesson.", "blue");
   } catch (error) {
     if (signal.aborted || error?.name === "AbortError") { telemetry.canceled = true; return; }
@@ -3255,10 +3588,12 @@ async function generateTutorVoiceV2() {
     setTutorStatus(`Could not generate: ${friendlyError(error)}`, "warn");
   } finally {
     telemetry.generationLatencyMs = Math.round(performance.now() - t0);
-    tutorActiveIdentity = "";
-    tutorActivePromise = null;
-    logTutorTelemetry(telemetry);
-    setBusy(false, mode === "read" ? "Read it aloud" : "Explain it aloud");
+    if (tutorController === controller) {
+      if (lesson) lesson.pending = false;
+      renderTutorChapterNav();
+      logTutorTelemetry(telemetry);
+      setBusy(false, "Start");
+    }
   }
 }
 
@@ -3313,6 +3648,7 @@ function activeTabIssueMessage(reason) {
 // "page" uses only the page text (ignoring any stray highlight). Omitting mode
 // keeps the legacy behaviour (prefer selection, else page) for tutor/mission.
 function getActiveTabContext(opts = {}) {
+  if (!requireSource("activeTab")) return Promise.resolve({ usable: false, reason: "source_disabled", text: "" });
   return new Promise(resolve => {
     const sidePanelText = (document.body?.innerText || "").slice(0, 8000);
     if (!extensionApi?.tabs?.query || !extensionApi?.scripting?.executeScript) {
@@ -3471,6 +3807,7 @@ function updatePdfSourceMode() {
 }
 
 function choosePdfFile() {
+  if (!requireSource("file")) return;
   setUploadCollapsed(false);
   document.getElementById("pdfFileInput")?.click();
 }
@@ -3485,6 +3822,8 @@ function handlePdfFileChange(event) {
 // Mission's slot. Every caller passes its own tool, so the limits enforced are
 // that tool's own -- which is the whole point of per-tool upload budgets.
 async function acceptToolFile(file, tool) {
+  const ownerSignal = learningController.signal;
+  if (!requireSource("file")) return null;
   if (!file) return null;
   if (isHeicFile(file)) { setToolUploadStatus(tool, HEIC_ADVICE, "warn"); return null; }
   const acceptedType = acceptedStudyTypes.includes(file.type) || /\.(pdf|txt|jpe?g|png)$/i.test(file.name);
@@ -3496,6 +3835,7 @@ async function acceptToolFile(file, tool) {
   }
   if (file.type === "application/pdf" || /\.pdf$/i.test(file.name)) {
     const { pages, scanned, reliable } = await inspectPdf(file);
+    if (ownerSignal.aborted) return null;
     const pageCap = toolLimit(tool, "pdfPages");
     const cap = scanned ? Math.min(maxScannedPdfPages, pageCap) : pageCap;
     if (reliable && pages > cap) {
@@ -3508,6 +3848,8 @@ async function acceptToolFile(file, tool) {
 }
 
 async function handleStudyFile(file, tool = "pdf") {
+  const ownerSignal = learningController.signal;
+  if (!requireSource("file")) return;
   if (!file) return;
   if (isHeicFile(file)) {
     selectedPdfFile = null;
@@ -3530,6 +3872,7 @@ async function handleStudyFile(file, tool = "pdf") {
   }
   if (file.type === "application/pdf" || /\.pdf$/i.test(file.name)) {
     const { pages, scanned, reliable } = await inspectPdf(file);
+    if (ownerSignal.aborted) return;
     const pageCap = toolLimit(tool, "pdfPages");
     // A scanned page is an image to the model, so it costs far more than a text
     // page. Keep the tighter of the two rather than the scanned default alone.
@@ -3553,6 +3896,12 @@ async function handleStudyFile(file, tool = "pdf") {
     }
   }
   selectedPdfFile = file;
+  if (tutorSourceMode() === "file" && (tutorController || tutorQueue)) {
+    cancelTutorRequest();
+    resetTutorPlayer();
+    showTutorPlayer(false);
+    setTutorStatus("");
+  }
   // New file: drop the shared cached text and the old built pack so nothing stale is reused.
   currentSourceText = "";
   currentSourceLabel = "";
@@ -3635,7 +3984,10 @@ function initUploadDropZone(tool = "pdf") {
     // Math and Explain keep their own file and their own limits.
     if (tool === "math") { await handleMathFile(file); return; }
     if (tool === "explain") {
-      selectedExplainFile = (await acceptToolFile(file, "explain")) || null;
+      const ownerSignal = learningController.signal;
+      const accepted = await acceptToolFile(file, "explain");
+      if (ownerSignal.aborted) return;
+      selectedExplainFile = accepted || null;
       renderExplainFilePill();
       return;
     }
@@ -3770,7 +4122,9 @@ function stopMissionProgress() {
 }
 
 async function buildPdfStudyPack() {
+  const ownerSignal = learningController.signal;
   const settings = await getOpenAISettings();
+  if (ownerSignal.aborted) return;
   if (!settings) {
     setPdfStatus(portalToken
       ? "This account needs an active KiddieGPT plan to build a study mission."
@@ -3786,6 +4140,7 @@ async function buildPdfStudyPack() {
   let activeContext = null;
   if (!useFileSource) {
     activeContext = await getActiveTabContext();
+    if (ownerSignal.aborted) return;
     if (!activeContext.usable) {
       setPdfStatus(activeTabIssueMessage(activeContext.reason), "warn");
       return;
@@ -3809,6 +4164,7 @@ async function buildPdfStudyPack() {
     const pack = cached || (useFileSource
       ? await buildPdfWithOpenAI(selectedPdfFile, settings, challenge, gradeBand)
       : await buildStudyPackFromActiveTab(settings, challenge, gradeBand, activeContext));
+    if (ownerSignal.aborted) return;
     if (packKey) lastStudyPack = { key: packKey, pack };
     currentStudyPack = pack;
     missionQuizSets = [pack.quiz];
@@ -3829,8 +4185,10 @@ async function buildPdfStudyPack() {
     logLesson(pack.mainIdea ? pack.mainIdea.slice(0, 60) : (useFileSource ? selectedPdfFile?.name : "Active tab"));
     setPdfStatus("Study mission ready. Read it first, then practice.", "blue");
   } catch (error) {
+    if (ownerSignal.aborted) return;
     setPdfStatus(`Could not build study mission: ${friendlyError(error)}`, "warn");
   } finally {
+    if (ownerSignal.aborted) return;
     stopMissionProgress();
     setPdfBusy(false);
   }
@@ -3958,7 +4316,7 @@ function updateMathModeUi() {
     button.classList.toggle("active", active);
     button.setAttribute("aria-pressed", String(active));
     if (button.dataset.mathMode === "solution") {
-      button.textContent = mathParentPinHash && !mathAnswersRevealed ? "Solution locked" : "Solution";
+      button.textContent = mathParentPinHash && mathAnswerGate && !mathAnswersRevealed ? "Solution locked" : "Solution";
     }
   });
   const solveButton = document.getElementById("mathSolveButton");
@@ -3969,7 +4327,7 @@ function updateMathModeUi() {
 
 function setMathMode(mode) {
   mathMode = mode === "solution" ? "solution" : "help";
-  if (mathMode === "solution" && mathParentPinHash && !mathAnswersRevealed) {
+  if (mathMode === "solution" && mathParentPinHash && mathAnswerGate && !mathAnswersRevealed) {
     mathPinPromptOpen = true;
   } else if (mathMode === "help") {
     mathPinPromptOpen = false;
@@ -3983,6 +4341,8 @@ function setMathMode(mode) {
 }
 
 function shouldHideMathSolution() {
+  const current = mathSolveState.problems[mathSolveState.index];
+  if (current?.solutionToken && !current.solutionRevealed) return true;
   const serverGate = portalRequireSteps || Boolean(mathParentPinHash);
   const gateActive = localDevBypassEnabled()
     ? mathAnswerGate && Boolean(mathParentPinHash)
@@ -3990,8 +4350,8 @@ function shouldHideMathSolution() {
   return gateActive && !mathAnswersRevealed;
 }
 
-function renderMathSolutionLocked(current) {
-  return `${renderMathFullSolutionPanel(current)}${renderMathPinGate()}`;
+function renderMathSolutionLocked() {
+  return renderMathPinGate();
 }
 
 function getMathAnswerOption(current) {
@@ -4154,7 +4514,7 @@ function renderMathSolution() {
       const solutionLocked = mathMode === "solution" && shouldHideMathSolution();
       steps.innerHTML = `
         ${renderMathProblemStatement(current, problems.length)}
-        ${mathMode === "solution" ? (solutionLocked ? renderMathSolutionLocked(current) : renderMathFullSolutionPanel(current)) : renderMathHelpPanel(current)}
+        ${mathMode === "solution" && !current.hintsOnly ? (solutionLocked ? renderMathSolutionLocked() : renderMathFullSolutionPanel(current)) : renderMathHelpPanel(current)}
       `;
     }
   }
@@ -4428,6 +4788,7 @@ function pinResetHtml() {
 
 function rerenderPinResetSurfaces() {
   renderParentPinArea();
+  renderSourcePermissions();
   renderMathSolution();
 }
 
@@ -4438,11 +4799,10 @@ async function startPinReset(where) {
     rerenderPinResetSurfaces();
     return;
   }
-  const result = await requestOtp(email);
-  // requestOtp drives the sign-in gate's state too; put that back to idle so
-  // the gate isn't left mid-flow if it opens later.
-  otpState = { step: "email", email: "", sentCode: "" };
-  pinResetState = { step: "code", where, email, sentCode: result.testCode || "", msg: "" };
+  const owner = currentLearningOwner();
+  await requestOtp(email, true);
+  if (owner !== currentLearningOwner()) return;
+  pinResetState = { step: "code", where, email, msg: "" };
   rerenderPinResetSurfaces();
   document.getElementById("pinResetCode")?.focus();
 }
@@ -4450,11 +4810,15 @@ async function startPinReset(where) {
 async function verifyPinReset() {
   const code = document.getElementById("pinResetCode")?.value.trim() || "";
   if (!code) return;
+  const state = pinResetState;
   try {
-    await verifyOtp(pinResetState.email, code);
+    const result = await verifyOtp(state.email, code, true);
+    if (state !== pinResetState) return;
+    pinResetState.token = result.token;
     pinResetState.step = "newpin";
     pinResetState.msg = "";
   } catch {
+    if (state !== pinResetState) return;
     pinResetState.msg = "That code didn't match. Check the newest email.";
   }
   rerenderPinResetSurfaces();
@@ -4469,9 +4833,17 @@ async function completePinReset() {
     document.getElementById("pinResetNew")?.focus();
     return;
   }
-  mathParentPinHash = await hashPin(pin);
-  mathAnswerGate = true;
-  await saveSettings({ mathParentPin: mathParentPinHash, mathAnswerGate: true });
+  try {
+    if (!pinResetState.token) return;
+    await portalFetch("/api/parent/lock", { method: "POST", token: pinResetState.token, body: { action: portalSession?.parentLockConfigured ? "reset" : "setup", pin } });
+    if (portalSession) portalSession.parentLockConfigured = true;
+    mathParentPinHash = "server";
+    await storageRemove(["mathParentPin"]);
+  } catch (error) {
+    pinResetState.msg = friendlyError(error);
+    rerenderPinResetSurfaces();
+    return;
+  }
   mathAnswersRevealed = false;
   mathPinPromptOpen = false;
   resetPinResetState();
@@ -4479,12 +4851,34 @@ async function completePinReset() {
 }
 
 async function unlockMathReveal() {
+  const token = portalToken;
+  const childId = portalSession?.childId;
+  const solveToken = mathSolveToken;
+  const index = mathSolveState.index;
+  const problem = mathSolveState.problems[index];
+  let unlocked;
   const input = document.getElementById("mathRevealPin");
   const msg = document.getElementById("mathRevealPinMsg");
   const pin = input?.value.trim() || "";
   if (!pin) return;
-  const ok = mathParentPinHash && (await hashPin(pin)) === mathParentPinHash;
+  let ok = false;
+  try {
+    if (portalSession?.parentLockConfigured) {
+      unlocked = await portalFetch("/api/parent/lock", { method: "POST", body: { action: "verify", pin, childId, solutionToken: problem?.solutionToken } });
+      ok = true;
+    } else ok = mathParentPinHash && (await hashPin(pin)) === mathParentPinHash;
+  } catch (error) {
+    if (msg) { msg.hidden = false; msg.textContent = friendlyError(error); }
+    return;
+  } finally { if (input) input.value = ""; }
+  if (token !== portalToken || childId !== portalSession?.childId || solveToken !== mathSolveToken) return;
+  if (index !== mathSolveState.index || problem !== mathSolveState.problems[index]) return;
   if (ok) {
+    if (unlocked?.problem) {
+      const resolved = normalizeMathProblems({ problems: [unlocked.problem] })[0];
+      if (!resolved) return;
+      mathSolveState.problems[index] = { ...problem, ...resolved, solutionRevealed: true };
+    }
     mathAnswersRevealed = true;
     mathPinPromptOpen = false;
     mathMode = "solution";
@@ -4714,6 +5108,8 @@ function normalizeMathProblems(result) {
       },
       check: check && (check.math || check.why) ? check : null,
       answer: cleanMathText(solution.answer || item.answer || "See final line"),
+      solutionToken: typeof item.solutionToken === "string" ? item.solutionToken : "",
+      hintsOnly: result.hintsOnly === true,
       choice: cleanMathText(solution.choice || solution.option || item.choice || item.option || item.answerChoice || item.correctOption || ""),
       figure: normalizeFigure(item.figure),
       disputed: false,
@@ -4912,6 +5308,8 @@ async function handleMathFileChange(event) {
 // two paths to the same slot with different validation is how a tool ends up
 // accepting by drop what it refuses by button.
 async function handleMathFile(file) {
+  const ownerSignal = learningController.signal;
+  if (!requireSource("file")) return;
   if (!file) return;
   if (isHeicFile(file)) {
     // Clear the selection to match what the panel now shows. The size branch
@@ -4938,6 +5336,7 @@ async function handleMathFile(file) {
   if (isPdf) {
     const pageCap = toolLimit("math", "pdfPages");
     const { pages, reliable } = await inspectPdf(file);
+    if (ownerSignal.aborted) return;
     if (reliable && pages > pageCap) {
       selectedMathFile = null;
       setMathUploadState(null, pageCap === 1
@@ -4989,6 +5388,8 @@ async function solveMathOnce({ settings, parts = [], sourceText, gradeBand, disp
     : "";
   const request = {
     settings,
+    operation: "math-solve",
+    sourceKind: lastMathSolve?.sourceKind || currentSourceKind(),
     parts,
     model,     // optional per-call override; otherwise the backend/Admin config decides
     advanced,  // true for "Reconsider and solve it again" -> backend uses the Adv model
@@ -5011,6 +5412,7 @@ async function checkMathOnce({ settings, parts = [], sourceText, problems, model
     : "";
   const result = await callOpenAIJson({
     settings,
+    operation: "math-check",
     parts,
     model,
     moderate: false,
@@ -5363,7 +5765,7 @@ function isComplexMathDiagram(transcribed) {
 
 function getMathVisionParts(transcribed) {
   const parts = lastMathSolve?.visionParts;
-  return mathVisionEscalation && isComplexMathDiagram(transcribed) && Array.isArray(parts) ? parts : [];
+  return mathVisionEscalation && isComplexMathDiagram(transcribed) && Array.isArray(parts) ? parts.filter(part => part.type === "input_image") : [];
 }
 
 function mathPlaceholderFromTranscript(transcribed, index, total) {
@@ -5382,6 +5784,7 @@ function mathPlaceholderFromTranscript(transcribed, index, total) {
 async function transcribeMathProblems({ settings, parts, gradeBand, model }) {
   return callOpenAIJson({
     settings,
+    operation: "math-transcribe",
     parts,
     model,
     moderate: false,
@@ -5416,8 +5819,11 @@ async function saveMathSession() {
       owner,
       savedAt: Date.now(),
       gradeBand: lastMathSolve.gradeBand,
+      sourceKind: lastMathSolve.sourceKind,
       transcript: lastMathSolve.transcript || [],
-      problems: mathSolveState.problems,
+      problems: mathSolveState.problems.map(problem => problem.solutionToken
+        ? { ...problem, solutionRevealed: false, lines: [], check: null, answer: "", choice: "" }
+        : problem),
       index: mathSolveState.index
     }});
   } catch { /* storage full or unavailable — not worth failing a solve over */ }
@@ -5437,9 +5843,15 @@ async function restoreMathSession() {
   }
   // No visionParts: a restored worksheet has no image, so anything that would
   // re-read the picture falls back to the transcribed text.
-  lastMathSolve = { transcript: saved.transcript || [], gradeBand: saved.gradeBand || "6-8", visionParts: [] };
+  lastMathSolve = { transcript: saved.transcript || [], gradeBand: saved.gradeBand || "6-8", sourceKind: saved.sourceKind, visionParts: [] };
+  const child = portalSession?.children?.find(student => student.id === portalSession.childId);
+  const discardPlaintext = portalSession?.parentLockConfigured && child?.answerLockEnabled !== false
+    && saved.problems.some(problem => problem.status === "ready" && !problem.solutionToken);
   mathSolveState.problems = saved.problems.map(problem =>
-    problem.status === "solving" ? { ...problem, status: "idle" } : problem);
+    problem.status === "solving" || (discardPlaintext && !problem.solutionToken)
+      ? { ...problem, status: "idle", lines: [], check: null, answer: "", choice: "" } : problem);
+  if (discardPlaintext) await storageRemove([key]);
+  if (owner !== currentLearningOwner()) return false;
   mathSolveState.index = Math.min(saved.index || 0, saved.problems.length - 1);
   mathCorrectionAttempts.clear();
   // Re-gate. A revealed answer should not stay revealed across a restart, or
@@ -5493,10 +5905,11 @@ async function solveMathProblemInPlace({ settings, gradeBand, index, token, sign
     try {
       rawResult = await solveMathOnce({ settings, parts: visualParts, sourceText, gradeBand, disputeNote: mathSingleSolveNote(placeholder.equation), signal });
       resolved = normalizeMathProblems(rawResult);
-      const usable = resolved[0]?.lines?.some(line => line.math) && resolved[0]?.answer && resolved[0].answer !== "See final line";
+      const usable = resolved[0]?.solutionToken || resolved[0]?.hintsOnly || (resolved[0]?.lines?.some(line => line.math) && resolved[0]?.answer && resolved[0].answer !== "See final line");
       if (!usable) throw new Error("The first solve response did not include a complete answer.");
     } catch (firstError) {
-      if (signal?.aborted || firstError?.name === "AbortError" || token !== mathSolveToken) throw firstError;
+      if (signal?.aborted || firstError?.name === "AbortError" || token !== mathSolveToken
+        || ["content_blocked", "safety_unavailable", "auth_required", "answer_locked", "cap_reached"].includes(firstError?.code)) throw firstError;
       // Vision problems with a diagram get one focused retry on the advanced
       // model (Admin "OpenAI model (Adv)") — it handles dense geometry more
       // reliably — while the first pass stays on the standard model.
@@ -5599,7 +6012,7 @@ async function solveMathWithAI() {
       return;
     }
     const transcript = [{ statement: pasted, meta: "Math · typed" }];
-    lastMathSolve = { transcript, gradeBand, visionParts: [] };
+    lastMathSolve = { transcript, gradeBand, sourceKind: "text", visionParts: [] };
     mathCorrectionAttempts.clear();
     mathSolveState.index = 0;
     mathSolveState.problems = [mathPlaceholderFromTranscript(transcript[0], 0, 1)];
@@ -5695,7 +6108,7 @@ async function solveMathWithAI() {
     return;
   }
 
-  lastMathSolve = { transcript, gradeBand, visionParts: parts };
+  lastMathSolve = { transcript, gradeBand, sourceKind: currentSourceKind(), visionParts: parts };
   clearMathSession();   // a new worksheet supersedes whatever was stored
   const total = transcript.length;
   const problems = transcript.map((item, index) => mathPlaceholderFromTranscript(item, index, total));
@@ -5825,7 +6238,7 @@ async function correctMathProblem() {
     try {
       updateMathThinkingStage("Checking the corrected answer…");
       const correctedSource = mathTranscriptSource({ statement: corrected.equation, choices: transcribed?.choices, diagram: transcribed?.diagram, meta: corrected.meta });
-      const verdicts = await checkMathOnce({ settings, parts: visualParts, sourceText: correctedSource, problems: [corrected] });
+      const verdicts = corrected.solutionToken || corrected.hintsOnly ? [] : await checkMathOnce({ settings, parts: visualParts, sourceText: correctedSource, problems: [corrected] });
       corrected.disputed = verdicts.some(verdict => verdict.index === 0 && !verdict.agree);
       checked = true;
     } catch (error) {
@@ -5900,6 +6313,8 @@ function renderCaptureQr(url) {
 }
 
 async function startPhoneCapture() {
+  const ownerSignal = learningController.signal;
+  if (!requireSource("qr")) return;
   stopPhoneCapture();
   const box = document.getElementById("mathQrCode");
   if (box) box.innerHTML = "";
@@ -5909,15 +6324,18 @@ async function startPhoneCapture() {
   }
   setCaptureState("Getting your code…", "");
   const settings = await getOpenAISettings();
+  if (ownerSignal.aborted) return;
   const gradeBand = settings?.gradeBand || "6-8";
   try {
     const res = await portalFetch("/api/capture/session", { method: "POST", body: { childId: portalSession?.childId || undefined, gradeBand } });
+    if (ownerSignal.aborted) return;
     if (!res?.captureUrl || !res?.token) throw new Error("no_session");
     captureToken = res.token;
     renderCaptureQr(res.captureUrl);
     setCaptureState("Scan with your phone", "Open your phone camera, point it at this code, and snap the problem from your book.");
     pollCaptureResult(res.token);
   } catch (error) {
+    if (ownerSignal.aborted) return;
     setCaptureState("Couldn't start phone capture", friendlyError(error) || "Try again in a moment.", true);
   }
 }
@@ -5958,11 +6376,13 @@ function pollCaptureResult(token) {
 
 // Solve the portal's transcription through the same pipeline the image path uses.
 async function solveCapturedProblems(problems) {
+  const ownerSignal = learningController.signal;
   const transcript = (Array.isArray(problems) ? problems : [])
     .map(item => ({ statement: String(item.statement || ""), diagram: String(item.diagram || ""), meta: String(item.meta || ""), figure: item.figure }))
     .filter(item => item.statement);
   if (!transcript.length) { setCaptureState("No problem found", "I couldn't read a math problem. Try another photo.", true); return; }
   const settings = await getOpenAISettings();
+  if (ownerSignal.aborted) return;
   // Heading used to say "Turn on OpenAI first" while the body said "Sign in" —
   // two different remedies for one state. In production the key comes from the
   // portal, so signing in is the actual fix.
@@ -5972,7 +6392,7 @@ async function solveCapturedProblems(problems) {
   mathAnswersRevealed = false;
   mathPinPromptOpen = false;
   startMathThinking("Reading your problem, every number and label…", { gradeBand });
-  lastMathSolve = { transcript, gradeBand, visionParts: [] };
+  lastMathSolve = { transcript, gradeBand, sourceKind: "phoneScan", visionParts: [] };
   const total = transcript.length;
   const list = transcript.map((item, index) => mathPlaceholderFromTranscript(item, index, total));
   mathSolveState.index = 0;
@@ -6208,6 +6628,10 @@ function initExplainTool() {
   });
   document.getElementById("readClearButton")?.addEventListener("click", () => {
     selectedPdfFile = null;
+    cancelTutorRequest();
+    resetTutorPlayer();
+    showTutorPlayer(false);
+    setTutorStatus("");
     const input = document.getElementById("readFileInput");
     if (input) input.value = "";
     setToolUploadStatus("read", "", "");
@@ -6218,11 +6642,13 @@ function initExplainTool() {
     document.getElementById("explainFileInput")?.click();
   });
   document.getElementById("explainFileInput")?.addEventListener("change", async (event) => {
+    const ownerSignal = learningController.signal;
     const file = event.target.files?.[0];
     if (!file) return;
     // Same shared validator as Mission and Math, told which tool it is acting
     // for, so Explain's own fileBytes and pdfPages are what get enforced.
     const accepted = await acceptToolFile(file, "explain");
+    if (ownerSignal.aborted) return;
     selectedExplainFile = accepted || null;
     renderExplainFilePill();
   });
@@ -6255,6 +6681,7 @@ function initExplainTool() {
 
 function initTutorMode() {
   document.getElementById("tutorGenerateButton")?.addEventListener("click", generateTutorVoice);
+  document.getElementById("tutorDownloadButton")?.addEventListener("click", downloadTutorAudio);
   document.querySelectorAll("[data-tutor-mode]").forEach(card => {
     card.addEventListener("click", () => setTutorMode(card.dataset.tutorMode));
   });
@@ -6291,10 +6718,14 @@ function initTutorMode() {
     updateTutorTime();
     updateTutorHighlight();
   });
-  document.getElementById("tutorDepth")?.addEventListener("click", event => {
-    const btn = event.target.closest("[data-depth]");
-    if (btn) setTutorDepth(btn.dataset.depth);
+  document.getElementById("tutorLength")?.addEventListener("click", event => {
+    const button = event.target.closest("[data-tutor-minutes]");
+    if (button) setTutorLessonMinutes(button.dataset.tutorMinutes);
   });
+  document.getElementById("tutorPreviousChapter")?.addEventListener("click", () => {
+    if (tutorLessonSession && !tutorLessonSession.pending) showTutorLessonChapter(tutorLessonSession, tutorLessonSession.index - 1);
+  });
+  document.getElementById("tutorNextChapter")?.addEventListener("click", openNextTutorChapter);
   document.getElementById("tutorSpeed")?.addEventListener("change", event => {
     const rate = TutorVoice.parsePlaybackRate(event.target.value);
     tutorPlaybackRate = rate;
@@ -6322,6 +6753,7 @@ function initTutorMode() {
 }
 
 async function explainCurrentSource() {
+  const ownerSignal = learningController.signal;
   const button = document.getElementById("explainButton");
   const observation = document.getElementById("screenshotObservation");
   if (button) {
@@ -6331,6 +6763,7 @@ async function explainCurrentSource() {
   setScreenshotStatus("Explaining", "blue");
   try {
     const settings = await getOpenAISettings();
+    if (ownerSignal.aborted) return;
     if (!settings) {
       setScreenshotStatus("Sample");
       if (observation) observation.textContent = "KiddieGPT will explain the main idea in student-friendly language, then point out the important labels, clues, or vocabulary.";
@@ -6350,11 +6783,13 @@ async function explainCurrentSource() {
       // Same extraction Mission and Tutor use, so a PDF is read once and the
       // text is trimmed by this tool's own pageWords rather than Mission's.
       const source = await getSharedFileText(selectedExplainFile, settings, { shared: false });
+      if (ownerSignal.aborted) return;
       const text = trimToWords(source.text || "", toolLimit("explain", "pageWords"));
       sourceText = `Explain this file in grade-safe language.\nFile: ${selectedExplainFile.name}${text ? `\nText: ${text}` : ""}`;
     } else {
       const mode = explainPageSelect ? "selection" : "page";
       const context = await getActiveTabContext({ mode });
+      if (ownerSignal.aborted) return;
       if (!context.usable) {
         setScreenshotStatus(mode === "selection" ? "Highlight text" : "Can't read tab", "warn");
         if (observation) observation.textContent = activeTabIssueMessage(context.reason);
@@ -6366,11 +6801,13 @@ async function explainCurrentSource() {
     }
     const result = await callOpenAIJson({
       settings,
+      operation: "explain-source",
       instructions: "You are KiddieGPT, a grade-safe explainer for students up to 8th grade. Be short, clear, and encouraging." + explanationStyleNote(settings) + " Return only valid JSON." + UNTRUSTED_TEXT_GUARD,
       text: `${sourceText}\nReturn JSON with explanation string, remember string, vocabulary array of up to 3 short strings.`,
       parts
     });
     if (observation) {
+      if (ownerSignal.aborted) return;
       const vocab = Array.isArray(result.vocabulary) && result.vocabulary.length ? ` Key words: ${result.vocabulary.join(", ")}.` : "";
       observation.textContent = `${result.explanation || "Here is the main idea in simpler words."} ${result.remember || ""}${vocab}`.trim();
     }
@@ -6378,10 +6815,12 @@ async function explainCurrentSource() {
     bumpActivity("explains", 1);
     awardStars(2);
   } catch (error) {
+    if (ownerSignal.aborted) return;
     console.warn("Explain AI failed", error);
     setScreenshotStatus("Sample", "warn");
     if (observation) observation.textContent = "Could not reach AI, so KiddieGPT is showing the sample explanation flow.";
   } finally {
+    if (ownerSignal.aborted) return;
     if (button) {
       button.disabled = false;
       button.textContent = "Explain";
@@ -6408,6 +6847,7 @@ function resetFollowupCount(kind) {
 }
 
 async function answerExplainFollowup() {
+  const ownerSignal = learningController.signal;
   const input = document.getElementById("explainFollowupInput");
   const answer = document.getElementById("explainFollowupAnswer");
   if (!input || !answer) return;
@@ -6421,6 +6861,7 @@ async function answerExplainFollowup() {
   answer.innerHTML = `<span>Thinking...</span>`;
   try {
     const settings = await getOpenAISettings();
+    if (ownerSignal.aborted) return;
     if (!settings) throw new Error("No OpenAI settings");
     const parts = [];
     // Answer from the explanation we already generated — no page re-fetch.
@@ -6430,15 +6871,18 @@ async function answerExplainFollowup() {
     }
     const result = await callOpenAIJson({
       settings,
+      operation: "explain-followup",
       instructions: "You are KiddieGPT, a grade-safe tutor for K-8 students. Answer follow-up questions using only the explanation already given (and the screenshot if attached). If the answer isn't in it, say so and suggest re-running Explain. Keep it brief. Return only valid JSON." + UNTRUSTED_TEXT_GUARD,
       text: `Explanation already given to the student:\n${explanation}\n\nFollow-up question: ${question}\nReturn JSON with answer string and tryNext string.`,
       parts
     });
     // Counted only on a call that actually happened, so a failed request doesn't
     // silently eat the student's allowance.
+    if (ownerSignal.aborted) return;
     followupCounts.explain += 1;
     answer.innerHTML = `<span class="followup-question">You asked: ${escapeHtml(question)}</span><p>${escapeHtml(result.answer || "Here is a simpler way to think about it.")}</p><small>${escapeHtml(result.tryNext || "Try saying the idea back in your own words.")}</small>`;
   } catch {
+    if (ownerSignal.aborted) return;
     answer.innerHTML = `<b>You asked:</b> ${escapeHtml(question)}<br><span>KiddieGPT would answer using the same page or screenshot, then keep it short and grade-safe.</span>`;
   }
 }
@@ -6468,6 +6912,7 @@ function initMissionFollowup() {
 }
 
 async function answerMissionFollowup() {
+  const ownerSignal = learningController.signal;
   const input = document.getElementById("missionFollowupInput");
   const answer = document.getElementById("missionFollowupAnswer");
   if (!input || !answer) return;
@@ -6482,14 +6927,18 @@ async function answerMissionFollowup() {
   answer.innerHTML = "<span>Thinking...</span>";
   try {
     const settings = await getOpenAISettings();
+    if (ownerSignal.aborted) return;
     if (!settings) throw new Error("No OpenAI settings");
     const result = await callOpenAIJson({
       settings,
+      operation: "mission-followup",
       instructions: "You are KiddieGPT, a grade-safe study tutor for K-8 students. Answer from the study mission only. Return only valid JSON." + UNTRUSTED_TEXT_GUARD,
       text: `Study mission:\n${getCurrentStudyPackText()}\nStudent question: ${question}\nReturn JSON with answer string and tryNext string. Keep it short and useful.`
     });
+    if (ownerSignal.aborted) return;
     answer.innerHTML = `<span class="followup-question">You asked: ${escapeHtml(question)}</span><p>${escapeHtml(result.answer || pack.mainIdea)}</p><small>${escapeHtml(result.tryNext || "Try a flashcard or one quiz question next.")}</small>`;
   } catch {
+    if (ownerSignal.aborted) return;
     const terms = (pack.keyTerms || []).slice(0, 3).join(", ");
     const termLine = terms ? `Key words to watch: ${terms}.` : "";
     answer.innerHTML = `
@@ -6821,6 +7270,7 @@ function applyWritingFix(index) {
 }
 
 async function runWritingCoach() {
+  const ownerSignal = learningController.signal;
   const button = document.getElementById("writingRunButton");
   const input = document.getElementById("writingInput");
   const status = document.getElementById("writingOutputStatus");
@@ -6844,6 +7294,7 @@ async function runWritingCoach() {
   }
   clearWritingPrivacyHint();
   const settings = await getOpenAISettings();
+  if (ownerSignal.aborted) return;
   if (!settings) {
     if (status) status.textContent = "Add key";
     writingNotice("Add your OpenAI key", "Turn on OpenAI in Settings to get writing coaching.");
@@ -6859,9 +7310,11 @@ async function runWritingCoach() {
     if (writingState.action === "grammar") {
       const result = await callOpenAIJson({
         settings,
+        operation: "writing-grammar",
         instructions: "You are KiddieGPT Writing Studio for K-8 students. Find real mechanics problems only — spelling, punctuation, capitalization, grammar, and obvious clarity slips. Keep the student's own ideas, voice, and argument; never rewrite their content or add new ideas. Return only valid JSON." + UNTRUSTED_TEXT_GUARD,
         text: `${writingGradeGuidance(gradeBand)}\nStudent text:\n${text}\nReturn JSON with an issues array (up to 12). Each issue has: text = the exact substring copied verbatim from the student's writing, as short as possible (usually one word or a few words); type = one of Spelling, Punctuation, Capitalization, Grammar, Clarity; why = one short sentence in grade-appropriate language explaining the problem; fix = the corrected version of that same substring. Keep each flagged text as small as possible — prefer fixing one word over rephrasing several, and never reorder or reword beyond the mechanical fix. For spelling, the why must name what is tricky about the word or give the correct spelling, never just "spelled incorrectly." Only include genuine errors. If the writing is already clean, return an empty issues array.`
       });
+      if (ownerSignal.aborted) return;
       writingState.review = { text, issues: normalizeWritingIssues(result, text) };
       writingState.activeIssue = null;
       if (!writingState.review.issues.length) {
@@ -6876,18 +7329,22 @@ async function runWritingCoach() {
     } else {
       const result = await callOpenAIJson({
         settings,
+        operation: "writing-coach",
         instructions: "You are KiddieGPT Writing Studio for K-8 students. Coach the writer; never write their sentences for them. Give prompts and structure the student fills in — do not hand them a ready-to-copy claim, thesis, reason, or paragraph. Return only valid JSON." + UNTRUSTED_TEXT_GUARD,
         text: `Mode: ${writingState.action}. ${writingGradeGuidance(gradeBand)}\nStudent text or assignment:\n${text}\nReturn JSON with title string, status string, next as [short label, one short action the student does themselves], and checks as an array of 2 objects with label and text. Every text must be a prompt or a thing to check, never a finished sentence the student can copy. Keep it short and student-friendly.`
       });
+      if (ownerSignal.aborted) return;
       renderWritingResult(normalizeWritingResult(result));
     }
     bumpActivity("writingChecks", 1);
     awardStars(2);
   } catch (error) {
+    if (ownerSignal.aborted) return;
     console.warn("Writing AI failed", error);
     if (status) status.textContent = "Try again";
     writingNotice("Couldn't coach that", friendlyError(error));
   } finally {
+    if (ownerSignal.aborted) return;
     if (button) {
       button.disabled = false;
       button.textContent = config.button;
@@ -6899,21 +7356,21 @@ function renderParentPinArea() {
   const area = document.getElementById("parentPinArea");
   const note = document.getElementById("parentPinNote");
   const gateToggle = document.getElementById("mathAnswerGateToggle");
-  const locked = Boolean(mathParentPinHash);
+  const locked = Boolean(portalSession?.parentLockConfigured);
   if (gateToggle) {
     gateToggle.disabled = locked;
-    if (locked) gateToggle.checked = true;
+    if (locked) gateToggle.checked = mathAnswerGate;
   }
   if (!area) return;
-  if (locked && pinResetState.where === "settings" && pinResetState.step !== "idle") {
+  if (pinResetState.where === "settings" && pinResetState.step !== "idle") {
     area.innerHTML = pinResetHtml();
     if (note) note.textContent = "Reset the parent PIN.";
     return;
   }
   area.innerHTML = locked
-    ? `<span class="pin-badge">🔒 Answers locked</span><div class="pin-row"><input id="parentPinInput" type="password" inputmode="numeric" maxlength="6" placeholder="Enter PIN" autocomplete="off"><button id="parentPinRemove" type="button">Remove lock</button></div><button class="reveal-link pin-forgot" type="button" data-pin-forgot="settings">Forgot PIN?</button><small class="pin-msg" id="parentPinMsg" hidden></small>`
-    : `<div class="pin-row"><input id="parentPinInput" type="password" inputmode="numeric" maxlength="6" placeholder="4–6 digit PIN" autocomplete="off"><button id="parentPinSet" type="button">Lock answers</button></div><small class="pin-msg" id="parentPinMsg" hidden></small>`;
-  if (note) note.textContent = locked ? "Answers stay hidden until this PIN is entered." : "Set a PIN so only a parent can reveal answers.";
+    ? `<label class="pin-label" for="parentPinInput">Parent Lock PIN</label><div class="pin-row"><input id="parentPinInput" type="password" inputmode="numeric" maxlength="6" placeholder="Enter PIN" autocomplete="off"><button id="parentPinRemove" type="button">${mathAnswerGate ? "Allow answers" : "Lock answers"}</button></div><button class="reveal-link pin-forgot" type="button" data-pin-forgot="settings">Forgot PIN?</button><small class="pin-msg" id="parentPinMsg" hidden></small>`
+    : `<label class="pin-setup-password">Parent account password<input id="parentLockPassword" type="password" autocomplete="current-password"></label><label class="pin-label" for="parentPinInput">Parent Lock PIN</label><div class="pin-row"><input id="parentPinInput" type="password" inputmode="numeric" maxlength="6" placeholder="4–6 digit PIN" autocomplete="off"><button id="parentPinSet" type="button">Set Parent Lock</button></div><button class="reveal-link pin-forgot" type="button" data-pin-forgot="settings">Verify by email instead</button><small class="pin-msg" id="parentPinMsg" hidden></small>`;
+  if (note) note.textContent = locked ? "One PIN protects answer reveals and source permissions." : "One-time setup: verify your parent account and choose one PIN for answers and source permissions.";
 }
 
 async function handleParentPinAction(event) {
@@ -6924,34 +7381,54 @@ async function handleParentPinAction(event) {
   const msg = document.getElementById("parentPinMsg");
   const pin = input?.value.trim() || "";
   const showMsg = text => { if (msg) { msg.hidden = false; msg.textContent = text; } };
-  if (setBtn) {
-    if (!/^\d{4,6}$/.test(pin)) { showMsg("Use a 4 to 6 digit PIN."); return; }
-    mathParentPinHash = await hashPin(pin);
-    mathAnswerGate = true;
-    await saveSettings({ mathParentPin: mathParentPinHash, mathAnswerGate: true });
+  if (!/^\d{4,6}$/.test(pin)) { showMsg("Use a 4 to 6 digit PIN."); return; }
+  const button = setBtn || removeBtn;
+  if (button.disabled) return;
+  button.disabled = true;
+  const password = document.getElementById("parentLockPassword");
+  try {
+    await portalFetch("/api/parent/lock", { method: "POST", body: setBtn
+      ? { action: "setup", pin, childId: portalSession?.childId, parentPassword: password?.value || "" }
+      : { action: "answer-lock", pin, childId: portalSession?.childId, enabled: !mathAnswerGate } });
+    if (portalSession) portalSession.parentLockConfigured = true;
+    mathParentPinHash = "server";
+    if (setBtn) mathAnswerGate = true;
+    else {
+      mathAnswerGate = !mathAnswerGate;
+      const child = portalSession?.children?.find(c => c.id === portalSession.childId);
+      if (child) child.answerLockEnabled = mathAnswerGate;
+    }
+    await storageRemove(["mathParentPin"]);
     mathAnswersRevealed = false;
     mathPinPromptOpen = false;
     renderParentPinArea();
+    renderSourcePermissions();
     renderMathSolution();
-  } else {
-    const ok = mathParentPinHash && (await hashPin(pin)) === mathParentPinHash;
-    if (!ok) { showMsg("That PIN didn't match."); return; }
-    mathParentPinHash = "";
-    await saveSettings({ mathParentPin: "" });
-    renderParentPinArea();
-    renderMathSolution();
-  }
+  } catch (error) { showMsg(friendlyError(error)); }
+  finally { if (input) input.value = ""; if (password) password.value = ""; button.disabled = false; }
 }
 
 // ---- Student selector: the children a parent set up on the portal ----
 function renderChildSelect() {
+  const previousPin = mathParentPinHash;
+  const previousGate = mathAnswerGate;
+  if (portalSession?.parentLockConfigured) {
+    mathParentPinHash = "server";
+    mathAnswerGate = portalSession.children?.find(c => c.id === portalSession.childId)?.answerLockEnabled !== false;
+  } else if (mathParentPinHash === "server") mathParentPinHash = "";
+  if (previousPin !== mathParentPinHash || previousGate !== mathAnswerGate) {
+    mathAnswersRevealed = false;
+    renderParentPinArea();
+    renderMathSolution();
+  }
+  renderSourcePermissions();
   const band = selectedStudentGradeBand();
   if (tutorGradeBand !== band) {
     tutorGradeBand = band;
     cancelTutorRequest();
     resetTutorPlayer();
     showTutorPlayer(false);
-    updateTutorDepthUi();
+    updateTutorLengthUi();
   }
   const select = document.getElementById("childSelect");
   if (!select) return;
@@ -6978,8 +7455,9 @@ function renderChildSelect() {
 async function onChildSelectChange(event) {
   const id = event.target.value;
   if (portalSession) portalSession.childId = id;
+  const switched = switchLearningOwner();
   await storageSet({ [PORTAL_CHILD_KEY]: id });
-  await switchLearningOwner();
+  await switched;
   renderChildSelect();
   renderStudentGoals();
   renderStars();
@@ -7181,6 +7659,7 @@ async function buildStudyPackFromActiveTab(settings, challenge = "Balanced", gra
   context = context || await getActiveTabContext();
   const result = await callOpenAIJson({
     settings,
+    operation: "mission-build",
     instructions: "You are KiddieGPT, a parent-safe study helper for grades K-8. Build study aids from active page text. Do not provide answer dumps. Return only valid JSON." + UNTRUSTED_CONTENT_GUARD,
     text: `Create a kid-facing study pack from this active tab for a grade ${gradeBand} student. Match the wording and difficulty to grade ${gradeBand}. Challenge level: ${challenge} (Less = simpler recall, Balanced = mix recall and understanding, More = a few harder why/how questions without going above grade level). Every quiz question and flashcard MUST come from this page's actual content, not general knowledge. Return JSON with keys: mainIdea string, keyTerms array of 6 short strings, rememberThis string, quiz array of ${toolLimit("mission", "quizCount")} objects with question, choices array of 4 strings, answer string, flashcards array of ${toolLimit("mission", "cardCount")} objects with term and meaning, readAloud string. Title: ${context.title}. URL: ${context.url}. Text: ${context.text}`
   });
@@ -7194,15 +7673,16 @@ async function buildPdfWithOpenAI(file, settings, challenge = "Balanced", gradeB
   const byteCap = toolLimit("mission", "fileBytes");
   if (file.size > byteCap) throw new Error(`Study file must be under ${formatBytes(byteCap)}.`);
   setPdfStatus("Reading study file...", "blue");
-  const fileData = await readStudySourceDataUrl(file);
-  const studySourcePart = getOpenAIStudySourcePart(file, fileData);
+  const source = await getSharedFileText(file, settings);
+  settings.learningSignal?.throwIfAborted();
   setPdfStatus("Sending study source to the tutor...", "blue");
   const result = await callOpenAIJson({
     settings,
-    tool: "pdf",
+    operation: "mission-build",
+    sourceKind: "localFile",
     instructions: "You are KiddieGPT, a parent-safe study helper for grades K-8. Help the student learn from the uploaded study source. Do not provide answer dumps. Return only valid JSON." + UNTRUSTED_CONTENT_GUARD,
     text: `Create a kid-facing study pack from this uploaded study source for a grade ${gradeBand} student. Match the wording and difficulty to grade ${gradeBand}. Challenge level: ${challenge}. If challenge is Less, keep wording simpler and focus on recall. If Balanced, mix recall and understanding. If More, include a few harder why/how questions without going above grade level. It may be a PDF, text file, or image. If it is an image, read the visible text, diagrams, tables, and labels. Every quiz question and flashcard MUST come from this source's actual content, not general knowledge. Return JSON with keys: mainIdea string, keyTerms array of 6 short strings, rememberThis string, quiz array of ${toolLimit("mission", "quizCount")} objects with question, choices array of 4 strings, answer string, flashcards array of ${toolLimit("mission", "cardCount")} objects with term and meaning, readAloud string. Do not include parent summaries or parent notes. Filename: ${file.name}`,
-    parts: [studySourcePart]
+    parts: [{ type: "input_text", text: trimToWords(source.text, toolLimit("mission", "pageWords")) }]
   });
   setPdfStatus("Turning the response into a study pack...", "blue");
   return normalizeStudyPack(result);
@@ -7498,7 +7978,7 @@ function updateMathCaptureCard(state, detail = "") {
   `;
 }
 
-function injectSelectionOverlay(labelText) {
+function injectSelectionOverlay(labelText, requestId) {
   if (document.getElementById("kiddiegpt-math-capture-overlay")) return;
   const overlay = document.createElement("div");
   overlay.id = "kiddiegpt-math-capture-overlay";
@@ -7581,7 +8061,7 @@ function injectSelectionOverlay(labelText) {
     };
     cleanup();
     if (rect.width < 12 || rect.height < 12) return;
-    chrome.runtime.sendMessage({ type: "KIDDIEGPT_MATH_REGION_SELECTED", rect });
+    chrome.runtime.sendMessage({ type: "KIDDIEGPT_MATH_REGION_SELECTED", rect, requestId });
   });
   document.addEventListener("keydown", onKeydown, true);
 }
@@ -7608,8 +8088,10 @@ function cropDataUrl(dataUrl, rect) {
 }
 
 async function captureMathProblemRegion() {
+  if (!requireSource("screenshot")) return;
   selectedMathFile = null;
   regionCaptureTarget = "math";
+  const requestId = regionCaptureRequest = crypto.randomUUID();
   if (!extensionApi?.tabs?.query || !extensionApi?.scripting?.executeScript) {
     selectedMathCapture = null;
     captureMathVisibleTabFallback("Capturing the visible page instead...");
@@ -7617,6 +8099,7 @@ async function captureMathProblemRegion() {
   }
   updateMathCaptureCard("selecting");
   extensionApi.tabs.query({ active: true, currentWindow: true }, tabs => {
+    if (requestId !== regionCaptureRequest) return;
     const tab = tabs?.[0];
     if (!tab?.id) {
       captureMathVisibleTabFallback("Capturing the visible page instead...");
@@ -7629,9 +8112,9 @@ async function captureMathProblemRegion() {
     extensionApi.scripting.executeScript({
       target: { tabId: tab.id },
       func: injectSelectionOverlay,
-      args: ["the math problem"]
+      args: ["the math problem", requestId]
     }, () => {
-      if (extensionApi.runtime.lastError) {
+      if (extensionApi.runtime.lastError && requestId === regionCaptureRequest) {
         captureMathVisibleTabFallback("Chrome blocked area select, so KiddieGPT is capturing the visible page.");
       }
     });
@@ -7639,6 +8122,8 @@ async function captureMathProblemRegion() {
 }
 
 async function captureMathVisibleTabFallback(message = "Capturing the visible page for math...") {
+  const ownerSignal = learningController.signal;
+  if (!requireSource("screenshot")) return;
   selectedMathFile = null;
   if (!extensionApi?.tabs?.captureVisibleTab) {
     updateMathCaptureCard("unavailable", "Capture is available after installing KiddieGPT as a Chrome extension.");
@@ -7650,6 +8135,7 @@ async function captureMathVisibleTabFallback(message = "Capturing the visible pa
   }
   updateMathCaptureCard("selecting", message);
   extensionApi.tabs.captureVisibleTab({ format: "png" }, dataUrl => {
+    if (ownerSignal.aborted) return;
     if (extensionApi.runtime.lastError || !dataUrl) {
       selectedMathCapture = null;
       updateMathCaptureCard("unavailable", "Chrome blocked this page. Try a normal webpage or upload the worksheet.");
@@ -7661,6 +8147,8 @@ async function captureMathVisibleTabFallback(message = "Capturing the visible pa
 }
 
 function finishMathRegionCapture(rect) {
+  const ownerSignal = learningController.signal;
+  if (!requireSource("screenshot")) return;
   selectedMathFile = null;
   if (!extensionApi?.tabs?.captureVisibleTab) {
     updateMathCaptureCard("unavailable");
@@ -7668,14 +8156,18 @@ function finishMathRegionCapture(rect) {
   }
   updateMathCaptureCard("selecting", "Saving the selected math area...");
   extensionApi.tabs.captureVisibleTab({ format: "png" }, async dataUrl => {
+    if (ownerSignal.aborted) return;
     if (extensionApi.runtime.lastError || !dataUrl) {
       updateMathCaptureCard("unavailable", "Could not capture this tab. Try uploading a file.");
       return;
     }
     try {
-      selectedMathCapture = await cropDataUrl(dataUrl, rect);
+      const cropped = await cropDataUrl(dataUrl, rect);
+      if (ownerSignal.aborted) return;
+      selectedMathCapture = cropped;
       updateMathCaptureCard("captured", "Selected area saved. Click Give Me Nudge when ready.");
     } catch {
+      if (ownerSignal.aborted) return;
       updateMathCaptureCard("unavailable", "Could not crop the selected area. Try again.");
     }
   });
@@ -7742,12 +8234,14 @@ function renderTutorCapture(src) {
 }
 
 function captureTutorRegion() {
+  if (!requireSource("screenshot")) return;
   setToolSource("read", "screenshot");
   regionCaptureTarget = "read";
   captureExplainRegionCore();
 }
 
 function captureExplainRegion() {
+  if (!requireSource("screenshot")) return;
   setToolSource("explain", "screenshot");
   regionCaptureTarget = "explain";
   captureExplainRegionCore();
@@ -7756,26 +8250,30 @@ function captureExplainRegion() {
 // Shared by Explain and Tutor: identical overlay, crop and permission handling.
 // Only the target and the destination differ, and those are set by the caller.
 function captureExplainRegionCore() {
+  const requestId = regionCaptureRequest = crypto.randomUUID();
   if (!extensionApi?.tabs?.query || !extensionApi?.scripting?.executeScript) {
     captureVisibleTab(); // dev/preview or restricted: fall back to full-tab capture
     return;
   }
   setExplainCaptureSelecting();
   extensionApi.tabs.query({ active: true, currentWindow: true }, tabs => {
+    if (requestId !== regionCaptureRequest) return;
     const tab = tabs?.[0];
     if (!tab?.id) { captureVisibleTab(); return; }
     if (isBlockedSiteUrl(tab.url)) { showExplainBlocked(); return; }
     extensionApi.scripting.executeScript({
       target: { tabId: tab.id },
       func: injectSelectionOverlay,
-      args: ["what you want explained"]
+      args: ["what you want explained", requestId]
     }, () => {
-      if (extensionApi.runtime.lastError) captureVisibleTab();
+      if (extensionApi.runtime.lastError && requestId === regionCaptureRequest) captureVisibleTab();
     });
   });
 }
 
 function finishExplainRegionCapture(rect) {
+  const ownerSignal = learningController.signal;
+  if (!requireSource("screenshot")) return;
   const forTutor = regionCaptureTarget === "read";
   const fail = (short, detail) => {
     if (forTutor) setTutorCaptureError(detail);
@@ -7788,6 +8286,7 @@ function finishExplainRegionCapture(rect) {
   }
   if (!forTutor) setScreenshotStatus("Capturing", "blue");
   extensionApi.tabs.captureVisibleTab({ format: "png" }, async dataUrl => {
+    if (ownerSignal.aborted) return;
     if (extensionApi.runtime.lastError || !dataUrl) {
       fail("Use sample", "Couldn't read the page just then. Try again.");
       if (!forTutor) useSampleScreenshot();
@@ -7795,18 +8294,24 @@ function finishExplainRegionCapture(rect) {
     }
     try {
       const cropped = await cropDataUrl(dataUrl, rect);
+      if (ownerSignal.aborted) return;
       renderScreenshot(cropped);
     } catch {
+      if (ownerSignal.aborted) return;
       fail("Try again", "That selection couldn't be cropped. Try dragging a slightly bigger box.");
     }
   });
 }
 
 async function captureVisibleTab() {
+  const ownerSignal = learningController.signal;
+  if (!requireSource("screenshot")) return;
   showPanel("screenshot");
   setToolSource("explain", "screenshot");
   setScreenshotStatus("Capturing", "blue");
-  if (await activeTabIsBlocked()) { showExplainBlocked(); return; }
+  const blocked = await activeTabIsBlocked();
+  if (ownerSignal.aborted) return;
+  if (blocked) { showExplainBlocked(); return; }
 
   if (!extensionApi?.tabs?.captureVisibleTab) {
     setScreenshotStatus("Unavailable", "warn");
@@ -7815,6 +8320,7 @@ async function captureVisibleTab() {
   }
 
   extensionApi.tabs.captureVisibleTab({ format: "png" }, dataUrl => {
+    if (ownerSignal.aborted) return;
     if (extensionApi.runtime.lastError || !dataUrl) {
       setScreenshotStatus("Use sample", "warn");
       useSampleScreenshot();
@@ -7939,7 +8445,12 @@ extensionApi?.runtime?.onMessage?.addListener((message) => {
   // drop the gate, rather than leaving a sign-in screen over a signed-in state.
   if (message?.type === "KIDDIEGPT_SESSION_ADOPTED") {
     storageGet([PORTAL_TOKEN_KEY]).then(async (stored) => {
-      portalToken = stored[PORTAL_TOKEN_KEY] || "";
+      const incoming = stored[PORTAL_TOKEN_KEY] || "";
+      if (incoming !== portalToken) {
+        portalSession = null;
+        portalToken = incoming;
+        await switchLearningOwner();
+      }
       if (!portalToken) return;
       await refreshEntitlement();
       hidePortalGate();
@@ -7947,7 +8458,8 @@ extensionApi?.runtime?.onMessage?.addListener((message) => {
     });
     return;
   }
-  if (message?.type === "KIDDIEGPT_MATH_REGION_SELECTED" && message.rect) {
+  if (message?.type === "KIDDIEGPT_MATH_REGION_SELECTED" && message.rect && regionCaptureRequest && message.requestId === regionCaptureRequest) {
+    regionCaptureRequest = "";
     if (regionCaptureTarget === "explain" || regionCaptureTarget === "read") finishExplainRegionCapture(message.rect);
     else finishMathRegionCapture(message.rect);
   }
@@ -8014,16 +8526,17 @@ getSettings().then(data => {
   });
   setToolSource("pdf", data.pdfSource || "file");
   setToolSource("read", data.readSource || data.pdfSource || "file");
-  if (data.tutorExplainDepth === "deep" || data.tutorExplainDepth === "standard") tutorExplainDepth = data.tutorExplainDepth;
+  tutorLessonMinutes = TutorVoice.normalizeLessonMinutes(data.tutorLessonMinutes);
   if (data.tutorMode) setTutorMode(data.tutorMode);
-  updateTutorDepthUi(); // reflect restored grade/depth/mode (also enforces K-2 = Standard)
+  updateTutorLengthUi();
   if (data.tutorPlaybackRate) {
     tutorPlaybackRate = TutorVoice.parsePlaybackRate(data.tutorPlaybackRate);
     const speed = document.getElementById("tutorSpeed");
     if (speed) speed.value = String(tutorPlaybackRate);
   }
   mathAnswerGate = data.mathAnswerGate !== false;
-  mathParentPinHash = data.mathParentPin || "";
+  mathParentPinHash = portalSession?.parentLockConfigured ? "server" : data.mathParentPin || "";
+  if (portalSession?.parentLockConfigured) mathAnswerGate = portalSession.children?.find(c => c.id === portalSession.childId)?.answerLockEnabled !== false;
   mathMode = data.mathMode === "solution" ? "solution" : "help";
   // Explanation is opt-in in Solution mode. Ignore the old inverted setting so
   // existing sessions start in the new, quieter default.
