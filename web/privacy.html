@@ -49,7 +49,7 @@
   <p>Depending on the device and feature, the following may be stored in browser or extension storage rather than in a KiddieGPT account:</p>
   <ul>
     <li>learning-tool preferences, such as grade level, explanation style, math mode, and read-aloud settings;</li>
-    <li>a rolling activity tally covering roughly the last seven days — counts of tool use and "stars" earned, not saved prompts or answers;</li>
+    <li>a rolling activity tally covering roughly the last seven days, including tool-use counts, stars, reading activity, and quiz results;</li>
     <li>the current math session and cached per-tool usage limits;</li>
     <li>the parent PIN in hashed form (a one-way SHA-256 hash), never as readable PIN digits; and</li>
     <li>the sign-in token and account email used to keep the parent signed in.</li>
@@ -63,6 +63,7 @@
   <h3>3.2 Account, subscription &amp; usage data</h3>
   <p>When a parent creates an account, we collect the parent's name and email address, authentication and security records (such as a hashed password, a Google sign-in identifier, and email-verification status), billing identifiers from our payment processor, subscription or plan status, and sign-in and last-use timestamps. Each family may have up to three child profiles, which include the student name, grade level, reading level, and learning goals a parent enters, together with learning activity for that profile. Learning activity can include daily counts of tool use and per-lesson or per-quiz progress, which may contain quiz questions and the answers a child missed. Because a child's name is stored, we recommend using only a first name or nickname, not a full legal name.</p>
   <h3>3.3 Device, website &amp; log data</h3>
+  <p>The extension uses a randomly generated installation ID to sync learning activity without counting repeated uploads twice. It is not used to track browsing history or for advertising.</p>
   <p>When you use the Service, we and our hosting providers may automatically receive IP address, browser and device type, operating system, timestamps, requested pages, referring pages, and error information. We use this data for authentication, security, debugging, reliability, and basic service measurement—not for behavioral advertising.</p>
   <h3>3.4 Payment data</h3>
   <p>Subscriptions are processed by <strong>Stripe</strong>. KiddieGPT does not receive or store your full card number; we retain only Stripe identifiers and the amount and currency of a payment. Stripe handles payment details under its own <a href="https://stripe.com/privacy" target="_blank" rel="noopener">privacy policy</a>.</p>

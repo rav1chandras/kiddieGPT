@@ -14,7 +14,8 @@ function context() {
     getOpenAISettings: async () => ({}), renderMathSolution() {},
     mathTranscriptSource: () => '', getMathVisionParts: () => [], mathSingleSolveNote: () => '',
     normalizeMathProblems: () => [{ lines: [{ math: 'x=1' }], answer: '1' }],
-    applyMathChoiceGuard() {}, saveMathSession() {}, friendlyError: String
+    applyMathChoiceGuard() {}, saveMathSession() {}, friendlyError: String,
+    bumpActivity() { box.completed = (box.completed || 0) + 1; }, awardStars() {}
   };
   vm.createContext(box);
   vm.runInContext(solveCode, box);
@@ -28,11 +29,13 @@ function context() {
   assert.equal(calls, 1, 'Next must launch a solve');
   await vm.runInContext('ensureMathProblemSolved(0)', box);
   assert.equal(calls, 1, 'Ready problems are reused');
+  assert.equal(box.completed, 1, 'Only the first successful solve counts');
   box.mathSolveState.problems[0].status = 'idle';
   box.solveMathOnce = async () => { calls++; throw new DOMException('Cancelled', 'AbortError'); };
   await vm.runInContext('solveMathProblemInPlace({index:0,token:1})', box);
   assert.equal(calls, 2, 'Cancellation must not retry');
   assert.equal(box.mathSolveState.problems[0].status, 'idle');
+  assert.equal(box.completed, 1, 'Cancellation does not count');
 
   Object.assign(box, {
     learningOwner: 'student-a', currentLearningOwner: () => box.learningOwner,
@@ -58,7 +61,7 @@ function context() {
     resetLearningTools() {},
     storageSet: async value => Object.assign(savedActivity, value),
     loadActivity: async () => ({ today: { lessons: 5 } }),
-    restoreMathSession: async () => false, renderActivityDashboard() {}
+    restoreMathSession: async () => false, renderActivityDashboard() {}, scheduleActivitySync() {}
   });
   vm.runInContext(section('async function switchLearningOwner()', 'let activityCache ='), box);
   await box.switchLearningOwner();
@@ -78,5 +81,30 @@ function context() {
   vm.runInContext(section('async function callOpenAIJson(', '// ---- Parent sign-in gate'), box);
   await assert.rejects(box.callOpenAIJson({ settings: {}, text: '', maxOutputTokens: 1,
     timeoutMs: 10, signal: new AbortController().signal }), { name: 'AbortError' });
+  const sourceTab = { id: 1, windowId: 2, url: 'https://example.test/worksheet' };
+  let activeTab = sourceTab;
+  let switchAfterCapture = false;
+  let screenshots = 0;
+  Object.assign(box, {
+    extensionApi: { tabs: {
+      query: async () => [activeTab],
+      captureVisibleTab: async window => {
+        assert.equal(window, sourceTab.windowId);
+        screenshots++;
+        if (switchAfterCapture) activeTab = { ...sourceTab, id: 3 };
+        return 'test-image';
+      }
+    } },
+    isBlockedSiteUrl: () => false,
+    cropDataUrl: async () => 'test-crop'
+  });
+  vm.runInContext(section('async function captureSelectedRegion(', 'async function finishMathRegionCapture('), box);
+  assert.equal(await box.captureSelectedRegion({}, sourceTab, () => true), 'test-crop');
+  activeTab = { ...sourceTab, url: 'https://example.test/different-page' };
+  await assert.rejects(box.captureSelectedRegion({}, sourceTab, () => true), /Return to the page/);
+  assert.equal(screenshots, 1, 'a changed page is not captured');
+  activeTab = sourceTab;
+  switchAfterCapture = true;
+  await assert.rejects(box.captureSelectedRegion({}, sourceTab, () => true), /Return to the page/);
   console.log('Math lifecycle regressions passed: Next, reuse, cancellation, restore ownership, timeout.');
 })().catch(error => { console.error(error); process.exitCode = 1; });

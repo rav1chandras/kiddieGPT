@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
 const { once } = require("node:events");
 const path = require("node:path");
-const { randomBytes } = require("node:crypto");
+const { randomBytes, randomUUID } = require("node:crypto");
 const { Pool } = require("pg");
 const { acquireBillingLock } = require("../lib/billing-lock");
 
@@ -52,6 +52,20 @@ test("Postgres advisory locks and two server instances preserve upgrade/refund s
     assert.equal(crossInstanceEntitlement.active, true, "The second server must read the admin grant from Postgres");
     assert.equal(crossInstanceEntitlement.status, "active");
     assert.equal(crossInstanceEntitlement.manualAccess, true);
+    assert.equal((await call(first, "/api/parent/consent", { accepted: true }, token)).status, 200);
+    const profile = await fetch(first + "/api/parent/family/profile", {
+      method: "PUT", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+      body: JSON.stringify({ children: [{ studentName: "Ava" }] })
+    });
+    assert.equal(profile.status, 200);
+    const childId = (await profile.json()).family.children[0].id;
+    const day = new Date().toISOString().slice(0, 10);
+    const uploads = await Promise.all([first, second].map((base, index) => call(base, "/api/progress", {
+      childId, date: day, deviceId: randomUUID(), bucket: { mathSolved: index + 1 }
+    }, token)));
+    assert.deepEqual(uploads.map(upload => upload.status), [200, 200]);
+    assert.equal((await data()).studentProgress.find(row => row.childId === childId).bucket.mathSolved, 3,
+      "concurrent progress uploads on separate servers must both contribute");
     const db = await data();
     const f = db.families.find(f => f.email === email);
     Object.assign(f, { subscriptionStatus: "active", paymentStatus: "paid", plan: "Family Monthly", stripeSubscriptionId: "sub_mock_pg", stripePaymentId: "pi_mock_pg", lastPaymentAt: new Date(Date.now()-5*86400000).toISOString(), lastPaymentAmountCents: 1900, currentPeriodEnd: new Date(Date.now()+20*86400000).toISOString() });

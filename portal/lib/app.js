@@ -1505,18 +1505,18 @@ function familyTokenBudget(family, settings) {
 // estimate only over-restricts for the duration of the call.
 //
 // mutateDb is an unlocked read-modify-write, which drops concurrent increments
-// under exactly the load this is meant to bound. Serialise the usage path (only
-// this path, to keep the blast radius small) behind a promise chain.
-let aiUsageQueue = Promise.resolve();
-function withUsageLock(fn) {
-  const run = aiUsageQueue.then(fn, fn);
+// under exactly the load this is meant to bound. Usage reservations and progress
+// merges must read and write the latest row under a single lock.
+let lockedStateQueue = Promise.resolve();
+function withSharedStateLock(fn) {
+  const run = lockedStateQueue.then(fn, fn);
   // Keep the chain alive even if a link rejects.
-  aiUsageQueue = run.then(() => undefined, () => undefined);
+  lockedStateQueue = run.then(() => undefined, () => undefined);
   return run;
 }
 
-function mutateUsageDb(fn) {
-  return withUsageLock(async () => {
+function mutateLockedState(fn) {
+  return withSharedStateLock(async () => {
     if (!pgPool) return mutateDb(fn);
     await flushPending();
     const previous = stateCache;
@@ -1561,7 +1561,7 @@ function addChildTokens(family, childId, tokens) {
 // Reserve `estimate` tokens if the account can afford them. Returns the budget
 // snapshot so the caller can report cap/used on refusal.
 function reserveFamilyTokens(auth, childId, estimate, settings) {
-  return mutateUsageDb((store) => {
+  return mutateLockedState((store) => {
     const fam = parentFamilyForIdentity(store, auth);
     const budget = familyTokenBudget(fam, settings);
     if (!isFamilyEntitled(fam) || !ownedChild(fam, childId) || budget.remaining < estimate) return { ok: false, ...budget };
@@ -1574,7 +1574,7 @@ function reserveFamilyTokens(auth, childId, estimate, settings) {
 function reconcileFamilyTokens(auth, childId, estimate, actual) {
   const delta = (Number(actual) || 0) - estimate;
   if (!delta) return Promise.resolve();
-  return mutateUsageDb((store) => {
+  return mutateLockedState((store) => {
     const fam = parentFamilyForIdentity(store, auth);
     addChildTokens(fam, childId, delta);
   });
@@ -3900,6 +3900,9 @@ app.post(["/api/auth/otp/request", "/api/auth/student/otp/request", "/api/auth/p
     mode = result.mode || "mock";
   } catch (error) {
     mutateDb((db) => monitor(db, "warning", "auth", "Login OTP email failed", { email, detail: String(error.message || error) }, email));
+    if (purpose === "parent_lock" || !isReviewAccount(email)) {
+      return res.status(503).json({ ok: false, error: "otp_delivery_unavailable" });
+    }
   }
   // Only the reviewer account gets its code back in the response (shown on-screen).
   return res.json({ ok: true, mode, ...(purpose !== "parent_lock" && isReviewAccount(email) ? { testCode: otp } : {}) });
@@ -4831,9 +4834,13 @@ app.put("/api/account/email-preferences", requireParent, (req, res) => {
 // calls OpenAI, or to record non-AI tool opens). AI proxy routes below record
 // usage automatically, so the extension should not double-report those.
 // ---- Student progress sync (rich per-day activity from the extension) -------
-// The extension debounces and re-POSTs the whole day bucket as activity grows,
-// so writes are idempotent: last write for a (childId, date) wins. Buckets hold
-// counts, quiz titles, and question text only — never student name/email.
+// Each install syncs cumulative day buckets. Replays and stale uploads do not
+// erase progress, and separate installs contribute to the same student day.
+const PROGRESS_COUNTERS = [
+  "lessons", "readingSessions", "readingSeconds", "cardsReviewed",
+  "mathSolved", "tutorLessons", "explains", "writingChecks", "quizAttempts"
+];
+const PROGRESS_DEVICE_LIMIT = 16;
 function clampProgressInt(value, max = 100000) {
   const n = Math.floor(Number(value) || 0);
   return n < 0 ? 0 : n > max ? max : n;
@@ -4843,24 +4850,19 @@ function clampProgressStr(value, len) {
 }
 function sanitizeProgressBucket(raw) {
   const b = raw && typeof raw === "object" ? raw : {};
-  const out = {
-    lessons: clampProgressInt(b.lessons),
-    cardsReviewed: clampProgressInt(b.cardsReviewed),
-    mathSolved: clampProgressInt(b.mathSolved),
-    tutorLessons: clampProgressInt(b.tutorLessons),
-    explains: clampProgressInt(b.explains),
-    writingChecks: clampProgressInt(b.writingChecks)
-  };
+  const out = Object.fromEntries(PROGRESS_COUNTERS.map(field => [field, clampProgressInt(b[field])]));
   if (b.lastLesson) out.lastLesson = clampProgressStr(b.lastLesson, 100);
-  const quizzes = Array.isArray(b.quizzes) ? b.quizzes.slice(0, 12) : [];
+  const quizzes = Array.isArray(b.quizzes) ? b.quizzes.slice(-12) : [];
+  out.quizAttempts = Math.max(out.quizAttempts, quizzes.length);
   out.quizzes = quizzes.map((raw) => {
     const quiz = raw && typeof raw === "object" ? raw : {};
     const missed = Array.isArray(quiz.missed) ? quiz.missed.slice(0, 12) : [];
+    const total = clampProgressInt(quiz.total, 10000);
     return {
       title: clampProgressStr(quiz.title || "Quiz", 100),
-      score: clampProgressInt(quiz.score, 10000),
-      total: clampProgressInt(quiz.total, 10000),
-      ts: Number(quiz.ts) || Date.now(),
+      score: clampProgressInt(quiz.score, total),
+      total,
+      ts: clampProgressInt(quiz.ts, Date.now() + 86400000),
       missed: missed.map((raw) => {
         const item = raw && typeof raw === "object" ? raw : {};
         return {
@@ -4873,16 +4875,39 @@ function sanitizeProgressBucket(raw) {
   });
   return out;
 }
+function mergeProgressSnapshots(previous, incoming) {
+  const out = Object.fromEntries(PROGRESS_COUNTERS.map(field =>
+    [field, Math.max(previous?.[field] || 0, incoming[field] || 0)]));
+  out.quizAttempts = Math.max(out.quizAttempts, previous?.quizzes?.length || 0);
+  const title = (incoming.lessons >= (previous?.lessons || 0) ? incoming.lastLesson : previous?.lastLesson)
+    || previous?.lastLesson;
+  if (title) out.lastLesson = title;
+  const quizzes = new Map();
+  for (const quiz of [...(previous?.quizzes || []), ...incoming.quizzes]) {
+    quizzes.set(JSON.stringify([quiz.ts, quiz.title, quiz.score, quiz.total]), quiz);
+  }
+  out.quizzes = [...quizzes.values()].sort((a, b) => a.ts - b.ts).slice(-12);
+  return out;
+}
+
+function combineProgressDevices(devices) {
+  const buckets = Object.values(devices);
+  const out = Object.fromEntries(PROGRESS_COUNTERS.map(field =>
+    [field, buckets.reduce((sum, bucket) => sum + (bucket[field] || 0), 0)]));
+  const title = buckets.find(bucket => bucket.lastLesson)?.lastLesson;
+  if (title) out.lastLesson = title;
+  out.quizzes = buckets.flatMap(bucket => bucket.quizzes || []).sort((a, b) => a.ts - b.ts).slice(-12);
+  return out;
+}
 function progressRowsForChild(db, familyId, childId, days) {
   const hasWindow = days !== undefined && days !== null && days !== "" && Number.isFinite(Number(days));
-  const cutoff = hasWindow ? Date.now() - Math.min(90, Math.max(1, Number(days))) * 86400000 : 0;
+  const today = new Date().toISOString().slice(0, 10);
+  const cutoff = hasWindow
+    ? new Date(Date.parse(today) - (Math.min(90, Math.max(1, Math.floor(Number(days)))) - 1) * 86400000).toISOString().slice(0, 10)
+    : "";
   return (db.studentProgress || [])
     .filter((r) => r.familyId === familyId && r.childId === childId)
-    .filter((r) => {
-      if (!cutoff) return true;
-      const t = new Date((r.date || "") + "T00:00:00").getTime();
-      return !t || t >= cutoff;
-    })
+    .filter((r) => !cutoff || r.date >= cutoff)
     .sort((a, b) => (a.date < b.date ? 1 : -1))
     .map((r) => ({ date: r.date, bucket: r.bucket }));
 }
@@ -5005,30 +5030,53 @@ function requireAllowedSource(req, res, next) {
   next();
 }
 
-app.post("/api/progress", requireLearningSession, requireParentalConsent, (req, res) => {
+app.post("/api/progress", requireLearningSession, requireParentalConsent, async (req, res, next) => {
   const body = req.body || {};
   const date = String(body.date || "");
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return res.status(400).json({ error: "bad_date" });
-  const result = mutateDb((db) => {
+  const dateMs = Date.parse(date + "T00:00:00Z");
+  const cutoff = Date.now() - 730 * 86400000;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(dateMs) ||
+      new Date(dateMs).toISOString().slice(0, 10) !== date || dateMs < cutoff || dateMs > Date.now() + 86400000) {
+    return res.status(400).json({ error: "bad_date" });
+  }
+  const deviceId = body.deviceId;
+  if (deviceId !== undefined && (typeof deviceId !== "string" ||
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(deviceId))) {
+    return res.status(400).json({ error: "bad_device" });
+  }
+  const result = await mutateLockedState((db) => {
     const family = parentFamilyForIdentity(db, req.auth);
     if (!family) return { error: "family_not_found" };
     const child = ownedChild(family, body.childId);
     if (!child) return { error: "not_your_child" };
     db.studentProgress = Array.isArray(db.studentProgress) ? db.studentProgress : [];
-    const bucket = sanitizeProgressBucket(body.bucket);
     const idx = db.studentProgress.findIndex((r) => r.familyId === family.id && r.childId === child.id && r.date === date);
-    const row = { id: JSON.stringify([family.id, child.id, date]), familyId: family.id, childId: child.id, date, bucket, updatedAt: nowIso() };
+    const previous = db.studentProgress[idx];
+    const devices = { ...previous?.devices };
+    let legacyDevice = previous?.legacyDevice;
+    if (!legacyDevice && (deviceId || !previous?.devices)) legacyDevice = deviceId || "legacy";
+    if (legacyDevice === "legacy" && deviceId) {
+      if (devices.legacy) devices[deviceId] = devices.legacy;
+      delete devices.legacy;
+      legacyDevice = deviceId;
+    }
+    const key = deviceId || legacyDevice;
+    if (!devices[key] && Object.keys(devices).length >= PROGRESS_DEVICE_LIMIT) return { error: "device_limit" };
+    devices[key] = mergeProgressSnapshots(devices[key] || (!previous?.devices ? previous?.bucket : null),
+      sanitizeProgressBucket(body.bucket));
+    const bucket = combineProgressDevices(devices);
+    const row = { id: JSON.stringify([family.id, child.id, date]), familyId: family.id, childId: child.id, date, bucket, devices, legacyDevice, updatedAt: nowIso() };
     if (idx >= 0) db.studentProgress[idx] = row; else db.studentProgress.unshift(row);
     // Keep enough history to show a meaningful activity after a quiet season.
     // The parent UI only displays activity names, not historical dates.
-    const cutoff = Date.now() - 730 * 86400000;
     db.studentProgress = db.studentProgress
-      .filter((r) => { const t = new Date((r.date || "") + "T00:00:00").getTime(); return !t || t >= cutoff; })
-      .slice(0, 2000);
+      .filter((r) => Date.parse((r.date || "") + "T00:00:00Z") >= cutoff);
     return { ok: true };
-  });
+  }).catch(error => { next(error); return null; });
+  if (!result) return;
   if (result.error === "family_not_found") return res.status(404).json({ error: "family_not_found" });
   if (result.error === "not_your_child") return res.status(403).json({ error: "not_your_child" });
+  if (result.error === "device_limit") return res.status(409).json({ error: "device_limit" });
   res.json({ ok: true });
 });
 
@@ -5477,6 +5525,7 @@ app.get("/api/admin/logs/digest", requireAdmin, async (req, res) => {
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${settings.openaiApiKey}` },
         body: JSON.stringify({
           model: settings.openaiModel || "gpt-5.6-luna",
+          store: false,
           instructions: `You are an operations assistant for KiddieGPT, a kids' learning Chrome extension. You are given grouped error/issue data from the last ${days} days. Write a short brief (max 120 words) for a solo founder. Lead with extension-facing problems (crashes, login failures, AI failures) because those directly break the product for kids. Name the single most urgent group, the likely root cause, and one concrete next action. Plain text, no markdown headings, no fluff.`,
           input: JSON.stringify(compact),
           // Admin-only, so not an abuse vector, but it asks for ~120 words and
@@ -5675,7 +5724,7 @@ async function runAiResponse({ req, res, body, operation, tool, isMath, settings
           temperature: 1,
           top_p: 1,
           reasoning: { effort: advanced ? "high" : "medium" }
-        } : {})
+        } : { store: false })
       })
     });
     const data = await response.json().catch(() => ({}));
@@ -6101,7 +6150,7 @@ async function screenLockedAnswer(auth, childId, settings, operation, input, out
       method: "POST",
       signal: AbortSignal.timeout(20000),
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${settings.openaiApiKey}` },
-      body: JSON.stringify({ model: process.env.AI_ANSWER_REVIEW_MODEL || settings.openaiModel, instructions, input: reviewInput, max_output_tokens: maxOutput })
+      body: JSON.stringify({ model: process.env.AI_ANSWER_REVIEW_MODEL || settings.openaiModel, instructions, input: reviewInput, max_output_tokens: maxOutput, store: false })
     });
     if (!response.ok) throw new Error("Review unavailable");
     const data = await response.json();
@@ -6353,7 +6402,7 @@ app.get("/capture/:token", (req, res) => {
 app.post("/api/capture/:token/image", async (req, res) => {
   const token = req.params.token;
   // Claim the token single-use and flip to "solving" atomically.
-  const claim = await mutateUsageDb((db) => {
+  const claim = await mutateLockedState((db) => {
     const session = findCaptureSession(db, token);
     if (!session) return { error: "not_found" };
     if (captureExpired(session)) { session.status = "expired"; return { error: "expired" }; }
@@ -6437,7 +6486,7 @@ app.post("/api/capture/:token/image", async (req, res) => {
           temperature: 1,
           top_p: 1,
           reasoning: { effort: "medium" }
-        } : {})
+        } : { store: false })
       })
     });
     const data = await response.json().catch(() => ({}));

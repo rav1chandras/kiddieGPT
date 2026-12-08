@@ -35,6 +35,7 @@
   const DEFAULT_STANDARD_FRACTION = 0.5;                  // Standard = 50% of the band's Deep Dive max
   const DEFAULT_DEEP_DIVE_BANDS = ["3-5", "6-8", "9-12"]; // K-2 is always Standard (no Deep Dive)
   const LESSON_MINUTES = [5, 15, 30, 45, 60];
+  const DEFAULT_LESSON_MINUTES = 15;
   const DEFAULT_SPEECH_MODEL = "gpt-4o-mini-tts";
   const REALTIME_SPEECH_MODEL = "gpt-realtime-2.1-mini";
   const DEFAULT_WORDS_PER_MINUTE = 130;                   // spoken pace (duration estimates only)
@@ -216,7 +217,7 @@
 
   function normalizeLessonMinutes(value) {
     const minutes = Number(value);
-    return LESSON_MINUTES.includes(minutes) ? minutes : LESSON_MINUTES[0];
+    return LESSON_MINUTES.includes(minutes) ? minutes : DEFAULT_LESSON_MINUTES;
   }
 
   function chapterWordCap(session, band) {
@@ -697,6 +698,7 @@
     tutorConfigVersion,
     speechStyleVersion,
     buildLessonConfig,
+    DEFAULT_LESSON_MINUTES,
     normalizeLessonMinutes,
     planTutorChapters,
     buildChapterConfig,

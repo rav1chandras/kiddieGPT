@@ -16,7 +16,9 @@ test("lesson lengths preserve source order and do not split short material", () 
     assert.equal(chapters.join(" ").replace(/\s+/g, " "), source.replace(/\s+/g, " "));
   }
   assert.deepEqual(TutorVoice.planTutorChapters("Lava is molten rock.", 60), ["Lava is molten rock."]);
-  assert.equal(TutorVoice.normalizeLessonMinutes(90), 5);
+  assert.equal(TutorVoice.normalizeLessonMinutes(), 15);
+  assert.equal(TutorVoice.normalizeLessonMinutes(90), 15);
+  assert.equal(TutorVoice.normalizeLessonMinutes(5), 5);
 });
 
 test("chapter budgets respect source length, grade, and remaining time", () => {
@@ -37,6 +39,8 @@ test("Teach Me only generates a new chapter on demand; Read Aloud stays a single
   const nodes = Object.fromEntries(["tutorGenerateButton", "tutorChapterNav", "tutorChapterCount",
     "tutorPreviousChapter", "tutorNextChapter"].map(id => [id, {}]));
   const calls = { source: 0, chapter: 0, speech: 0, activity: 0 };
+  const entry = { audio: {} };
+  let refreshedChapters = 0;
   const loaded = [];
   const idle = () => {};
   const context = vm.createContext({
@@ -45,8 +49,9 @@ test("Teach Me only generates a new chapter on demand; Read Aloud stays a single
     document: { getElementById: id => nodes[id] },
     getOpenAISettings: async () => ({ gradeBand: "6-8" }),
     getTutorSource: async () => { calls.source++; return { label: "Earth science", text: source }; },
-    buildTutorChapter: async ({ normalizedSource }) => {
+    buildTutorChapter: async ({ normalizedSource, regenerate }) => {
       calls.chapter++;
+      if (regenerate) refreshedChapters++;
       return { title: `Lesson ${calls.chapter}`, transcript: normalizedSource };
     },
     synthesizeSegmentsV2: async ({ transcript }) => {
@@ -56,12 +61,15 @@ test("Teach Me only generates a new chapter on demand; Read Aloud stays a single
     toolLimit: () => 30000,
     startTutorQueue: (_, title) => { loaded.push(title); context.renderTutorChapterNav(); },
     resetTutorPlayer: idle, showTutorPlayer: idle, setTutorStatus: idle, setTutorButtonLabel: idle,
+    pauseTeachAudio: idle, renderTutorRefreshControl: idle,
+    requireSource: () => true, currentSourceKind: () => "text", teachResult: () => entry,
     bumpActivity: () => calls.activity++, awardStars: idle, logTutorTelemetry: idle,
     resolveVoice: () => "marin", resolveSpeechModel: () => "test",
     friendlyError: error => { throw error; }
   });
   context.newTutorRun = () => context.tutorController = new AbortController();
-  vm.runInContext(extract("function tutorLessonHasMore", "async function downloadTutorAudio") +
+  vm.runInContext(extract("function showSavedTutorResult", "function restoreTutorResult") +
+    extract("function tutorLessonHasMore", "async function downloadTutorAudio") +
     extract("async function generateTutorVoiceV2", "// ---- Adult / off-limits site gate"), context);
 
   await context.generateTutorVoiceV2();
@@ -79,8 +87,20 @@ test("Teach Me only generates a new chapter on demand; Read Aloud stays a single
   assert.equal(nodes.tutorNextChapter.hidden, true);
   assert.equal(context.tutorLessonHasMore({ ready: [1], sources: [1, 2], minutes: 15, generatedMs: 895000 }), false);
 
+  await context.generateTutorVoiceV2();
+  assert.deepEqual(calls, { source: 2, chapter: 3, speech: 3, activity: 1 });
+  assert.equal(nodes.tutorChapterCount.textContent, "Chapter 3");
+
   context.tutorMode = "read";
   await context.generateTutorVoiceV2();
-  assert.deepEqual(calls, { source: 2, chapter: 3, speech: 4, activity: 2 });
+  assert.deepEqual(calls, { source: 3, chapter: 3, speech: 4, activity: 2 });
+  await context.generateTutorVoiceV2();
+  assert.deepEqual(calls, { source: 4, chapter: 3, speech: 4, activity: 2 });
   assert.equal(nodes.tutorChapterNav.hidden, true);
+
+  context.tutorMode = "explain";
+  await context.generateTutorVoiceV2(null, { regenerate: true });
+  assert.deepEqual(calls, { source: 5, chapter: 4, speech: 5, activity: 3 });
+  assert.equal(refreshedChapters, 1);
+  assert.equal(nodes.tutorChapterCount.textContent, "Chapter 1");
 });

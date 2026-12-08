@@ -969,7 +969,7 @@
     // Fold a child's day buckets into totals + per-day action counts + a flat
     // quiz list, mirroring how the extension itself summarizes the week.
     function aggregateProgress(rows) {
-      var totals = { lessons: 0, cardsReviewed: 0, mathSolved: 0, tutorLessons: 0, explains: 0, writingChecks: 0, quizzes: 0 };
+      var totals = { lessons: 0, readingSessions: 0, cardsReviewed: 0, mathSolved: 0, tutorLessons: 0, explains: 0, writingChecks: 0, quizzes: 0 };
       var quizzes = [];
       var activities = [];
       var byDate = {};
@@ -981,27 +981,35 @@
         var b = row.bucket || {};
         var dayStamp = row.date ? new Date(row.date + "T00:00:00").getTime() : 0;
         totals.lessons += b.lessons || 0;
+        totals.readingSessions += b.readingSessions || 0;
         totals.cardsReviewed += b.cardsReviewed || 0;
         totals.mathSolved += b.mathSolved || 0;
         totals.tutorLessons += b.tutorLessons || 0;
         totals.explains += b.explains || 0;
         totals.writingChecks += b.writingChecks || 0;
         var qs = b.quizzes || [];
-        totals.quizzes += qs.length;
+        var quizAttempts = Math.max(b.quizAttempts || 0, qs.length);
+        totals.quizzes += quizAttempts;
         qs.forEach(function (q) { quizzes.push(q); });
         if (b.lastLesson) addActivity(b.lastLesson, "Study mission", "book-open", "green", dayStamp);
         else if (b.lessons) addActivity("Learning mission", "Study mission", "target", "green", dayStamp);
+        if (b.readingSessions) {
+          var minutes = Math.floor((b.readingSeconds || 0) / 60);
+          var seconds = (b.readingSeconds || 0) % 60;
+          var duration = [minutes ? minutes + "m" : "", seconds ? seconds + "s" : ""].filter(Boolean).join(" ");
+          addActivity("Mission reading completed", duration ? duration + " reading" : "Study Mission", "book-open", "green", dayStamp);
+        }
         if (b.cardsReviewed) addActivity("Flashcards reviewed", "Recall practice", "layers-2", "violet", dayStamp);
-        if (b.mathSolved) addActivity("Math practice", "Math Step Tutor", "calculator", "orange", dayStamp);
-        if (b.tutorLessons) addActivity("Tutor session", "Tutor", "headphones", "green", dayStamp);
-        if (b.explains) addActivity("Explanation practice", "Explain", "lightbulb", "orange", dayStamp);
+        if (b.mathSolved) addActivity("Math practice", "Math", "calculator", "orange", dayStamp);
+        if (b.tutorLessons) addActivity("Audio lesson", "Teach Me", "headphones", "green", dayStamp);
+        if (b.explains) addActivity("Written lesson", "Teach Me", "book-open", "orange", dayStamp);
         if (b.writingChecks) addActivity("Writing practice", "Writing check", "file-pen-line", "violet", dayStamp);
         qs.forEach(function (q) {
           var score = q.total ? q.score + "/" + q.total : "Quiz";
           addActivity(q.title || "Quiz completed", score, "circle-check", "green", Number(q.ts) || dayStamp);
         });
-        var actions = (b.lessons || 0) + (b.cardsReviewed || 0) + (b.mathSolved || 0) +
-          (b.tutorLessons || 0) + (b.explains || 0) + (b.writingChecks || 0) + qs.length;
+        var actions = (b.lessons || 0) + (b.readingSessions || 0) + (b.cardsReviewed || 0) + (b.mathSolved || 0) +
+          (b.tutorLessons || 0) + (b.explains || 0) + (b.writingChecks || 0) + quizAttempts;
         byDate[row.date] = (byDate[row.date] || 0) + actions;
       });
       activities.sort(function (a, b) { return b.stamp - a.stamp; });
@@ -1032,7 +1040,7 @@
       list.innerHTML = children.map(function (c) {
         var agg = aggregateProgress(c.progress);
         var t = agg.totals;
-        var totalActions = t.lessons + t.cardsReviewed + t.mathSolved + t.tutorLessons + t.explains + t.writingChecks + t.quizzes;
+        var totalActions = Object.values(t).reduce(function (sum, count) { return sum + count; }, 0);
         var tiles = [
           [t.lessons, "Missions built"],
           [t.cardsReviewed, "Flashcards reviewed"],
@@ -1108,7 +1116,7 @@
       var agg = aggregateProgress(selected.progress);
       var historyAgg = aggregateProgress(selected.activityHistory || selected.progress);
       var t = agg.totals;
-      var totalActions = t.lessons + t.cardsReviewed + t.mathSolved + t.tutorLessons + t.explains + t.writingChecks + t.quizzes;
+      var totalActions = Object.values(t).reduce(function (sum, count) { return sum + count; }, 0);
       var goalTotal = Math.max(0, Number(selected.goals && selected.goals.total) || 0);
       var goalCompleted = Math.min(goalTotal, Math.max(0, Number(selected.goals && selected.goals.completed) || 0));
       var goalPercent = goalTotal ? Math.round((goalCompleted / goalTotal) * 100) : 0;
@@ -1122,7 +1130,7 @@
         ? "A few learning activities are ready to revisit."
         : "Add a goal or start a learning session.";
       var allTimeTotals = historyAgg.totals;
-      var allTimeActions = allTimeTotals.lessons + allTimeTotals.cardsReviewed + allTimeTotals.mathSolved + allTimeTotals.tutorLessons + allTimeTotals.explains + allTimeTotals.writingChecks + allTimeTotals.quizzes;
+      var allTimeActions = Object.values(allTimeTotals).reduce(function (sum, count) { return sum + count; }, 0);
       var recent = historyAgg.activities.slice(0, 5);
       var activity = recent.length ? recent.map(function (item) {
         return '<div class="activity-item"><span class="activity-icon ' + text(item.color) + '"><i data-lucide="' + text(item.icon) + '"></i></span><span><strong>' + text(item.title) + '</strong><small>' + text(item.detail) + '</small></span></div>';
@@ -1136,12 +1144,15 @@
       renderIcons();
     }
 
+    var progressRequest = 0;
     async function loadProgress() {
-      if (!parentToken()) return;
+      var token = parentToken();
+      if (!token) return;
+      var request = ++progressRequest;
       try {
         var res = await parentAuthFetch("/api/account/progress");
         var data = await res.json();
-        if (res.ok) renderProgress(data);
+        if (res.ok && request === progressRequest && token === parentToken()) renderProgress(data);
       } catch (error) { /* keep empty state */ }
     }
 
@@ -4466,6 +4477,11 @@
     document.addEventListener("visibilitychange", refreshVisibleSubscription);
     window.addEventListener("focus", refreshVisibleSubscription);
     window.setInterval(refreshVisibleSubscription, 30000);
+    function refreshVisibleProgress() {
+      if (!document.hidden && document.querySelector('[data-parent-panel="overview"].is-active')) void loadProgress();
+    }
+    document.addEventListener("visibilitychange", refreshVisibleProgress);
+    window.addEventListener("focus", refreshVisibleProgress);
     updatePlanTiles();
     updateChildCards();
     preview();

@@ -9,11 +9,11 @@ chrome.runtime.onInstalled.addListener(() => {
 // left the panel still asking. This lets the portal HAND the token over on an
 // explicit click, rather than the extension scraping it.
 //
-// externally_connectable in the manifest already limits senders to the two
-// portal origins, but that is Chrome's check on the sender's URL, not proof the
+// externally_connectable limits senders to the portal origin, but that is
+// Chrome's check on the sender's URL, not proof the
 // payload is good. So the token is treated as untrusted input: verified against
 // the portal before it is stored, and discarded if it does not check out.
-const PORTAL_ORIGINS = ["https://app.kiddiegpt.com", "https://kiddiegpt1.vercel.app"];
+const PORTAL_ORIGINS = ["https://app.kiddiegpt.com"];
 const TOKEN_KEY = "kiddiegptStudentToken";
 const EMAIL_KEY = "kiddiegptPortalEmail";
 

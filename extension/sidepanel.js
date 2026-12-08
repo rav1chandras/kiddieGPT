@@ -1,11 +1,9 @@
 const panels = {
   dashboard: "dashboardPanel",
   pdf: "pdfPanel",
-  read: "readPanel",
+  teach: "teachPanel",
   math: "mathPanel",
   write: "writePanel",
-  screenshot: "screenshotPanel",
-  page: "screenshotPanel",
   settings: "settingsPanel"
 };
 
@@ -15,7 +13,7 @@ const legacySettingsViews = new Set(["classroom", "assignments", "insights", "sa
 // first-time user (or a store reviewer) can always see the product. Everything
 // else (the tools and Settings) requires an active portal session; opening one
 // while signed out raises the sign-in gate and keeps the user on Home behind it.
-const GATED_TOOLS = new Set(["pdf", "read", "math", "write", "screenshot", "page", "settings"]);
+const GATED_TOOLS = new Set(["pdf", "teach", "math", "write", "settings"]);
 
 const extensionApi = typeof chrome !== "undefined" ? chrome : null;
 const storageFallback = "kiddiegptSettings";
@@ -27,10 +25,8 @@ const storageFallback = "kiddiegptSettings";
 const PORTAL_TOKEN_KEY = "kiddiegptStudentToken";
 const PORTAL_EMAIL_KEY = "kiddiegptPortalEmail";
 const PORTAL_CHILD_KEY = "kiddiegptPortalChildId";
-// Deployed portal host — the ONE place to change when the custom domain
-// (app.kiddiegpt.com) is attached. Local dev overrides it via local-settings.js
-// (portalBaseUrl), which must never ship in the Web Store build.
-const PORTAL_BASE_URL = "https://kiddiegpt1.vercel.app";
+// Local dev can override the production portal through local-settings.js.
+const PORTAL_BASE_URL = "https://app.kiddiegpt.com";
 function portalBaseUrl() {
   const override = (globalThis.KIDDIEGPT_LOCAL_SETTINGS || {}).portalBaseUrl;
   return String(override || PORTAL_BASE_URL).replace(/\/+$/, "");
@@ -291,6 +287,7 @@ async function verifyOtp(email, code, recovery = false) {
 async function portalSignOut() {
   portalToken = "";
   portalSession = null;
+  closeSettingsIfLocked();
   await switchLearningOwner();
   otpState = { step: "email", email: "", sentCode: "" };
   await storageRemove([PORTAL_TOKEN_KEY]);
@@ -402,6 +399,7 @@ let entitlementCheckFailed = false;
 let entitlementRefreshPending = null;
 function markSubscriptionInactive() {
   if (portalSession) portalSession.entitled = false;
+  closeSettingsIfLocked();
   mathBackgroundPaused = true;
   renderPlanBanner();
   renderPortalGate("inactive", "Your plan has ended. Manage your plan to generate more study material.");
@@ -415,8 +413,10 @@ async function syncOpenPanelAccess() {
     if (session?.entitled) {
       hidePortalGate();
       renderChildSelect();
-    } else if (session) {
-      mathBackgroundPaused = true;
+      scheduleActivitySync();
+    } else {
+      if (session) mathBackgroundPaused = true;
+      closeSettingsIfLocked();
     }
     renderAuthButton();
     renderPlanBanner();
@@ -453,9 +453,7 @@ async function reportIssue(type, detail, context) {
       headers: { "Content-Type": "application/json", ...(portalToken ? { Authorization: `Bearer ${portalToken}` } : {}) },
       body: JSON.stringify({
         type,
-        // 4000 so a widened ai_unparseable sample survives the trip; the
-        // portal caps it again at the same figure.
-        detail: String(detail || "").slice(0, 4000),
+        detail: String(detail || "").slice(0, 1000),
         email: stored[PORTAL_EMAIL_KEY] || "",
         source: "extension",
         // Stamped here rather than at the nine call sites, so every report
@@ -482,7 +480,9 @@ if (typeof window !== "undefined") {
   window.addEventListener("error", (event) => {
     const msg = (event.error && event.error.message) || event.message || "";
     if (!msg || /ResizeObserver loop/.test(msg)) return; // ignore benign noise
-    reportIssue("extension_error", (msg + (event.filename ? " @ " + event.filename : "")).slice(0, 200));
+    reportIssue("extension_error", "Uncaught panel error", {
+      line: Number(event.lineno) || 0, column: Number(event.colno) || 0
+    });
   });
   // Every AI call in this panel is async, and "error" does NOT fire for a
   // rejected promise -- so the failures most likely to break a student's
@@ -494,21 +494,16 @@ if (typeof window !== "undefined") {
     const msg = (reason && (reason.message || reason.error || reason)) || "";
     const text = typeof msg === "string" ? msg : String(msg);
     if (!text || /ResizeObserver loop/.test(text)) return;
-    const where = (reason && reason.stack ? " @ " + String(reason.stack).split("\n")[1] : "").trim();
-    reportIssue("extension_error", ("Unhandled promise rejection: " + text + " " + where).slice(0, 400));
+    const location = String(reason?.stack || "").match(/\/(?:sidepanel|tutor-voice)\.js:(\d+):(\d+)/);
+    reportIssue("extension_error", "Unhandled panel promise rejection", {
+      line: Number(location?.[1]) || 0, column: Number(location?.[2]) || 0
+    });
   });
-  // Student flags a math answer as wrong → report WITH the problem + answer so
-  // the admin's "Reported problems" view is actionable, not just a count.
+  // Report the category without sending a child's worksheet to the issue log.
   document.addEventListener("click", (event) => {
     const btn = event.target.closest("[data-math-feedback]");
     if (!btn || btn.disabled) return;
-    const problem = mathSolveState.problems[mathSolveState.index] || {};
-    const readable = value => latexToReadable(cleanMathText(value || ""));
-    reportIssue(
-      "math_feedback",
-      `Student flagged a wrong math answer. Problem: "${readable(problem.equation)}" · Answer shown: "${readable(problem.answer)}"`,
-      { tool: "math", problem: readable(problem.equation), answerShown: readable(problem.answer) }
-    );
+    reportIssue("math_feedback", "Student flagged a math answer", { tool: "math" });
     btn.textContent = "Thanks — we'll review this";
     btn.disabled = true;
   });
@@ -516,19 +511,16 @@ if (typeof window !== "undefined") {
 
 // Map the active tool view to a metering label the portal understands.
 function toolForCurrentView() {
-  // "screenshot" is the Explain view. It reported as "math", so every Explain
-  // request drew on the child's daily math-problem quota and was capped by
-  // Math's reply limit. It reports as Tutor mode now -- the tool it belongs to.
-  const map = { math: "math", pdf: "pdf", read: "read", write: "write", screenshot: "read" };
+  const map = { math: "math", pdf: "pdf", teach: "read", write: "write" };
   return map[currentView] || "";
 }
 
 let selectedPdfFile = null;
-// Explain keeps its own file. Mission and Tutor deliberately share one so a
-// source is never read twice; Explain is a different question about a possibly
-// different document, so sharing would mean picking a file in one tool and
-// silently explaining it in another.
 let selectedExplainFile = null;
+let teachTab = "read";
+let teachSourceController = new AbortController();
+const teachResults = new Map();
+let teachResultKey = "";
 let currentStudyPack = null;
 let selectedMathCapture = null;
 let selectedMathFile = null;
@@ -557,12 +549,9 @@ async function hashPin(pin) {
 let selectedExplainCapture = null;
 // Which tool the drag-select region capture routes back to ("math" | "explain").
 let regionCaptureTarget = "math";
-// Tutor's own capture, kept separate from Explain's so switching tools does not
-// silently hand one tool the other's screenshot.
-let selectedTutorCapture = null;
 let tutorAudioUrl = "";
-let tutorMode = "read";
-let tutorLessonMinutes = 5;
+let tutorMode = "explain";
+let tutorLessonMinutes = TutorVoice.DEFAULT_LESSON_MINUTES;
 let tutorLessonSession = null;
 let tutorGradeBand = "6-8";        // cached from settings for synchronous UI decisions
 let tutorPlaybackRate = 1;
@@ -578,7 +567,9 @@ let tutorQueue = null;              // TutorVoice.TutorAudioQueue instance
 let tutorSegments = [];            // [{ id, text, durationMs }] for transcript render
 let tutorController = null;         // AbortController for the active request
 let tutorCurrentSentence = -1;
-let missionReadSeconds = 0;
+let missionReadElapsedMs = 0;
+let missionReadStartedAt = null;
+let missionReadStarted = false;
 let missionReadTimerId = 0;
 let missionReadDone = false;
 let activeMissionStep = "study";
@@ -601,7 +592,6 @@ const ttsChunkChars = 3800;       // stay under OpenAI's ~4096-char TTS limit pe
 const acceptedStudyTypes = ["application/pdf", "text/plain", "image/jpeg", "image/png"];
 const sourceState = {
   pdf: "file",
-  read: "file",
   math: "paste",
   explain: "page"
 };
@@ -612,9 +602,8 @@ const sourceState = {
 // this is an allowlist, not a shared superset.
 const TOOL_SOURCES = {
   pdf:     ["browser", "file"],
-  read:    ["browser", "screenshot", "file"],
   math:    ["paste", "screenshot", "file", "qr"],
-  explain: ["page", "screenshot", "file"]
+  explain: ["page", "screenshot", "file", "mission"]
 };
 
 const SOURCE_PERMISSION_KEYS = { browser: "activeTab", page: "activeTab", screenshot: "screenshot", file: "localFile", qr: "phoneScan" };
@@ -645,9 +634,8 @@ function requireSource(source) {
   showSourceLockNotice();
   return false;
 }
-function currentSourceKind() {
-  const tool = currentView === "page" || currentView === "screenshot" ? "explain" : currentView;
-  return SOURCE_PERMISSION_KEYS[sourceState[tool]] || "text";
+function currentSourceKind(tool = currentView) {
+  return SOURCE_PERMISSION_KEYS[sourceState[tool === "teach" ? "explain" : tool]] || "text";
 }
 function renderSourcePermissions() {
   const permissions = studentSourcePermissions();
@@ -660,13 +648,14 @@ function renderSourcePermissions() {
     if (locked) button.title = SOURCE_LOCK_MESSAGE;
     else button.removeAttribute("title");
   });
-  document.querySelectorAll('[id$="BrowseButton"], .upload-zone, [data-action="math-capture-region"], [data-action="capture-screenshot"], [data-action="capture-tutor-screenshot"]').forEach(control => {
+  document.querySelectorAll('[id$="BrowseButton"], .upload-zone, [data-action="math-capture-region"], [data-action="capture-screenshot"]').forEach(control => {
     const locked = !sourceAllowed(control.matches('.upload-zone, [id$="BrowseButton"]') ? "file" : "screenshot");
     control.dataset.sourceLocked = String(locked);
     control.setAttribute("aria-disabled", String(locked));
     if (locked) control.title = SOURCE_LOCK_MESSAGE;
     else control.removeAttribute("title");
   });
+  renderExplainPageBox();
   const settings = document.getElementById("sourcePermissionSettings");
   const signature = JSON.stringify([portalSession?.email, portalSession?.childId, permissions]);
   if (settings && settings.dataset.sourceSignature !== signature) {
@@ -696,6 +685,7 @@ document.addEventListener("click", event => {
 }, true);
 
 document.getElementById("saveSourcePermissions")?.addEventListener("click", async event => {
+  if (!hasSettingsAccess()) return;
   const button = event.currentTarget;
   const pin = document.getElementById("parentPinInput");
   const status = document.getElementById("sourcePermissionStatus");
@@ -708,7 +698,7 @@ document.getElementById("saveSourcePermissions")?.addEventListener("click", asyn
   status.textContent = "Saving…";
   try {
     const result = await portalFetch("/api/parent/source-permissions", { method: "PUT", body: { childId, permissions, pin: pin.value } });
-    if (token !== portalToken || childId !== portalSession?.childId) return;
+    if (!hasSettingsAccess() || token !== portalToken || childId !== portalSession?.childId) return;
     const child = portalSession.children.find(c => c.id === childId);
     if (child) child.sourcePermissions = result.permissions;
     renderSourcePermissions();
@@ -719,13 +709,14 @@ document.getElementById("saveSourcePermissions")?.addEventListener("click", asyn
 function toolAcceptsSource(tool, source) {
   return (TOOL_SOURCES[tool] || []).includes(source);
 }
-// Mission and Tutor share one source + one extracted text so nothing is read twice.
+// Keep the last study file extraction separate from the Teach Me source.
 let currentSourceText = "";
 let currentSourceLabel = "";
 let currentSourceKey = "";
 const missionMaxSets = 4;
 let missionQuizSets = [];
 let missionCardSets = [];
+const missionReviewedCards = new Set();
 const missionQuizState = {
   answers: {},
   submitted: false,
@@ -755,10 +746,10 @@ const toolDetails = {
     description: "Upload a homework PDF, worksheet, or notes packet. KiddieGPT turns it into a study mission with must-know facts, quiz practice, flashcards, and read-aloud review.",
     points: [["▣", "Open It", "Worksheet or chapter"], ["≡", "Find Big Ideas", "Notes kids can read"], ["✓", "Practice", "Quiz and cards"]]
   },
-  read: {
-    title: "Tutor Mode",
-    description: "Turn a Study Mission or active lesson page into a short teacher-style audio explanation students can play inside KiddieGPT.",
-    points: [["▶", "Pick Source", "Mission or active tab"], ["≡", "Teacher Script", "Simple lesson"], ["?", "Recall Check", "Say it back"]]
+  teach: {
+    title: "Teach Me",
+    description: "When something is hard to understand, read a simpler explanation or listen to a tutor lesson.",
+    points: [["▤", "Pick a source", "Page, picture, or file"], ["≡", "Read", "Simple explanation"], ["▶", "Listen", "Tutor lesson"]]
   },
   math: {
     title: "Math Step Tutor",
@@ -769,16 +760,6 @@ const toolDetails = {
     title: "Writing Studio",
     description: "Help students understand a prompt, check their own draft, or fix grammar without writing the assignment for them.",
     points: [["?", "Assignment", "Understand the task"], ["✎", "Draft", "Find what to add"], ["✓", "Grammar", "Clean up sentences"]]
-  },
-  screenshot: {
-    title: "Explain This",
-    description: "Explain the active page, selected text, screenshot, diagram, or worksheet in grade-safe language.",
-    points: [["⌕", "Pick Source", "Active page or screenshot"], ["≡", "Understand It", "Simple explanation"], ["?", "Ask Follow-up", "Keep learning"]]
-  },
-  page: {
-    title: "Explain This",
-    description: "Explain the active page, selected text, screenshot, diagram, or worksheet in grade-safe language.",
-    points: [["⌕", "Pick Source", "Active page or screenshot"], ["≡", "Understand It", "Simple explanation"], ["?", "Ask Follow-up", "Keep learning"]]
   }
 };
 
@@ -804,7 +785,7 @@ function selectedStudentGradeBand() {
 function getSettings() {
   return new Promise(resolve => {
     const localDefaults = globalThis.KIDDIEGPT_LOCAL_SETTINGS || {};
-    const defaults = { openaiDemoEnabled: false, openaiApiKey: "", openaiModel: MODELS.defaultText, openaiModelAdv: "", activeView: "dashboard", gradeBand: "6-8", explanationStyle: "Balanced", mathMode: "help", mathAnswerGate: true, mathParentPin: "", tutorMode: "read", tutorLessonMinutes: 5, tutorPlaybackRate: 1, studentVoice: "", ...localDefaults };
+    const defaults = { openaiDemoEnabled: false, openaiApiKey: "", openaiModel: MODELS.defaultText, openaiModelAdv: "", activeView: "dashboard", gradeBand: "6-8", explanationStyle: "Balanced", mathMode: "help", mathAnswerGate: true, mathParentPin: "", tutorMode: "explain", tutorLessonMinutes: TutorVoice.DEFAULT_LESSON_MINUTES, tutorPlaybackRate: 1, studentVoice: "", ...localDefaults };
     if (extensionApi?.storage?.local) {
       extensionApi.storage.local.get(defaults, data => {
         resolve({
@@ -860,28 +841,28 @@ function resetLearningTools() {
   learningController.abort();
   learningController = new AbortController();
   regionCaptureRequest = "";
-  selectedPdfFile = selectedExplainFile = selectedExplainCapture = selectedTutorCapture = null;
+  selectedPdfFile = selectedExplainFile = selectedExplainCapture = null;
   currentSourceText = currentSourceKey = currentSourceLabel = "";
   currentStudyPack = lastStudyPack = null;
   missionQuizSets = [];
   missionCardSets = [];
+  missionReviewedCards.clear();
   Object.assign(missionQuizState, { answers: {}, submitted: false, setNumber: 1 });
   Object.assign(missionCardsState, { index: 0, flipped: false, helpOpen: false, helpText: "", setNumber: 1 });
   resetMissionReading();
   stopMissionProgress();
   setPdfBusy(false);
   showMissionStep("study");
-  setUploadCollapsed(false);
   renderMissionCards();
   renderMissionQuiz();
   hideMissionFollowup();
   resetFollowupCount("mission");
-  resetFollowupCount("explain");
+  clearTeachResults();
   for (const id of ["missionOverview", "explainFollowupPanel", "explainFollowupAnswer", "missionFollowupAnswer", "mathCorrectPanel"]) {
     const element = document.getElementById(id);
     if (element) { element.hidden = true; if (id.endsWith("Answer")) element.textContent = ""; }
   }
-  for (const id of ["pdfFileInput", "readFileInput", "explainFileInput", "mathFileInput", "mathPasteInput", "explainFollowupInput", "missionFollowupInput", "writingInput"]) {
+  for (const id of ["pdfFileInput", "explainFileInput", "mathFileInput", "mathPasteInput", "explainFollowupInput", "missionFollowupInput", "writingInput"]) {
     const input = document.getElementById(id);
     if (input) input.value = "";
   }
@@ -893,7 +874,7 @@ function resetLearningTools() {
     const node = document.getElementById(id);
     if (node) node.textContent = "Choose a file or drag & drop it here";
   }
-  for (const id of ["pdfFileMeta", "screenshotObservation", "tutorTranscript", "tutorChapter", "tutorSourceSummary", "mathQrCode", "mathStepList", "explainUploadStatus", "mathUploadStatus"]) {
+  for (const id of ["pdfFileMeta", "screenshotObservation", "tutorTranscript", "tutorChapter", "mathQrCode", "mathStepList", "explainUploadStatus", "mathUploadStatus"]) {
     const node = document.getElementById(id);
     if (node) node.textContent = "";
   }
@@ -906,9 +887,10 @@ function resetLearningTools() {
   mathPinPromptOpen = false;
   resetPinResetState();
   updateMathCaptureCard();
-  renderTutorCapture(null);
-  regionCaptureTarget = "explain";
   renderScreenshot(null);
+  explainTab = null;
+  explainPageSelect = false;
+  renderExplainPageBox();
   regionCaptureTarget = "math";
   writingState.review = null;
   writingState.activeIssue = null;
@@ -920,7 +902,7 @@ function resetLearningTools() {
   if (tutorAudioUrl) URL.revokeObjectURL(tutorAudioUrl);
   tutorAudioUrl = "";
   showTutorPlayer(false);
-  renderTutorFilePill();
+  updateTeachMissionOption();
   updateStudyClearButton();
   renderExplainFilePill();
   for (const id of ["writingRunButton", "explainButton", "tutorGenerateButton", "mathSolveButton"]) {
@@ -938,7 +920,6 @@ function resetLearningTools() {
 async function switchLearningOwner() {
   const next = currentLearningOwner();
   if (next === learningOwner) return;
-  clearTimeout(activitySaveTimer);
   clearTimeout(activitySyncTimer);
   const previousKey = activityStorageKey;
   const previousActivity = pruneActivity(activityCache);
@@ -961,13 +942,15 @@ async function switchLearningOwner() {
   const activity = await loadActivity();
   if (next !== learningOwner) return;
   activityCache = activity;
+  scheduleActivitySync();
   await restoreMathSession();
   renderMathSolution();
   renderActivityDashboard();
 }
 let activityCache = {};
-let activitySaveTimer = 0;
 let activitySyncTimer = 0;
+let activitySyncPending = null;
+const activityDeviceKey = "kiddiegptProgressDevice";
 
 function activityDayKey(date = new Date()) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
@@ -1009,42 +992,58 @@ function loadActivity() {
 
 function persistActivity() {
   renderStars();
-  clearTimeout(activitySaveTimer);
-  activitySaveTimer = setTimeout(() => {
-    const pruned = pruneActivity(activityCache);
-    activityCache = pruned;
-    if (extensionApi?.storage?.local) {
-      extensionApi.storage.local.set({ [activityStorageKey]: pruned });
-    } else {
-      try { localStorage.setItem(activityStorageKey, JSON.stringify(pruned)); } catch {}
-    }
-  }, 400);
+  todaysActivityBucket().revision = crypto.randomUUID();
+  activityCache = pruneActivity(activityCache);
+  // Initiate the storage write now, even if the panel closes before upload.
+  void storageSet({ [activityStorageKey]: activityCache });
   scheduleActivitySync();
 }
 
-// Mirror the day's activity to the portal so the parent progress screen can show
-// it — local storage is device-only. Debounced upsert of the whole day bucket:
-// idempotent, offline-tolerant, and a no-op when signed out or in test mode.
-function scheduleActivitySync() {
-  if (!portalToken || portalToken === OTP_TEST_TOKEN) return;
+function scheduleActivitySync(delay = 750) {
+  if (!portalToken || portalToken === OTP_TEST_TOKEN || !learningOwner || !portalSession?.entitled) return;
   clearTimeout(activitySyncTimer);
-  activitySyncTimer = setTimeout(syncActivityToPortal, 1500);
+  activitySyncTimer = setTimeout(syncActivityToPortal, delay);
 }
 
 async function syncActivityToPortal() {
-  if (!portalToken || !learningOwner || learningOwner !== currentLearningOwner()) return;
-  const date = activityDayKey();
-  const bucket = activityCache[date];
-  if (!bucket) return;
+  const owner = learningOwner;
+  const token = portalToken;
+  const childId = portalSession?.childId;
+  const isCurrent = () => portalToken === token && learningOwner === owner && owner === currentLearningOwner();
+  if (!token || token === OTP_TEST_TOKEN || !owner || !childId || !portalSession?.entitled || !isCurrent()) return;
+  if (activitySyncPending) {
+    scheduleActivitySync();
+    return;
+  }
+  const ackKey = `${activityStorageKey}:synced`;
+  const buckets = JSON.parse(JSON.stringify(pruneActivity(activityCache)));
+  if (!Object.keys(buckets).length) return;
+  activitySyncPending = (async () => {
+    const stored = await storageGet([ackKey, activityDeviceKey]);
+    const acknowledged = pruneActivity(stored[ackKey]);
+    let deviceId = stored[activityDeviceKey];
+    if (!deviceId) {
+      deviceId = crypto.randomUUID();
+      await storageSet({ [activityDeviceKey]: deviceId });
+    }
+    for (const [date, { revision = "legacy", ...bucket }] of Object.entries(buckets)) {
+      if (!isCurrent()) return;
+      if (acknowledged[date] === revision) continue;
+      await portalFetch("/api/progress", {
+        method: "POST", token, signal: AbortSignal.timeout(10000),
+        body: { childId, deviceId, date, bucket }
+      });
+      acknowledged[date] = revision;
+      await storageSet({ [ackKey]: acknowledged });
+    }
+  })();
   try {
-    // TODO(backend): POST /api/progress { childId, date, bucket } upserts this
-    // student's day. Parent portal reads GET /api/progress?childId&days=7.
-    await portalFetch("/api/progress", {
-      method: "POST",
-      body: { childId: portalSession?.childId || undefined, date, bucket }
-    });
+    await activitySyncPending;
   } catch (error) {
-    console.warn("progress sync failed", error); // best effort; retries on next event
+    console.warn("Progress sync failed", error?.status || error?.name);
+    if (isCurrent()) scheduleActivitySync(15000);
+  } finally {
+    activitySyncPending = null;
   }
 }
 
@@ -1083,6 +1082,7 @@ function bumpActivity(field, count = 1) {
 function logQuizAttempt(title, score, total, missed = []) {
   const bucket = todaysActivityBucket();
   bucket.quizzes = bucket.quizzes || [];
+  bucket.quizAttempts = (bucket.quizAttempts ?? bucket.quizzes.length) + 1;
   bucket.quizzes.push({
     title: title || "Quiz",
     score,
@@ -1095,6 +1095,7 @@ function logQuizAttempt(title, score, total, missed = []) {
       chosen: String(item.chosen || "(blank)").slice(0, 60)
     }))
   });
+  bucket.quizzes = bucket.quizzes.slice(-12);
   awardStars(3 + (total && score / total >= 0.8 ? 2 : 0)); // took a quiz (+bonus for a strong score)
   persistActivity();
   renderActivityDashboard();
@@ -1152,12 +1153,21 @@ function renderActivityDashboard() {
   }
 }
 
-function showPanel(name) {
-  const normalizedName = legacySettingsViews.has(name) ? "settings" : name;
+function hasSettingsAccess(token = portalToken) {
+  return Boolean(token && token === portalToken && portalSession?.entitled);
+}
+
+function closeSettingsIfLocked() {
+  if (currentView === "settings" && !hasSettingsAccess()) showPanel("dashboard");
+}
+
+function showPanel(name, options = {}) {
+  const oldTeachView = name === "read" || name === "screenshot" || name === "page";
+  const normalizedName = oldTeachView ? "teach" : legacySettingsViews.has(name) ? "settings" : name;
   let panelName = panels[normalizedName] ? normalizedName : "dashboard";
-  // Tools need an active session; Home + Settings stay open. If gated, raise the
+  // Tools need an active session; Home stays open. If gated, raise the
   // sign-in gate and land the user on Home behind it.
-  if (GATED_TOOLS.has(panelName) && !portalSession?.entitled) {
+  if (GATED_TOOLS.has(panelName) && !hasSettingsAccess()) {
     showPortalGateForTool();
     panelName = "dashboard";
   }
@@ -1166,8 +1176,11 @@ function showPanel(name) {
   document.querySelectorAll(".view-panel").forEach(panel => {
     panel.classList.toggle("active", panel.id === panelId);
   });
-  document.querySelectorAll(".side-link[data-view]").forEach(button => {
-    button.classList.toggle("active", button.dataset.view === panelName);
+  document.querySelectorAll(".side-nav [data-view]").forEach(button => {
+    const active = button.dataset.view === panelName;
+    button.classList.toggle("active", active);
+    if (active) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
   });
 
   if (toolDetails[panelName]) {
@@ -1177,12 +1190,20 @@ function showPanel(name) {
   if (panelName === "dashboard") renderStars();
   // Ask the tab what it is each time Explain opens, so the card matches the tab
   // the student is actually looking at rather than the one they opened it on.
-  if (panelName === "screenshot") refreshExplainTabKind();
+  if (panelName === "teach") {
+    updateTeachMissionOption();
+    setTeachTab(options.tab || (name === "read" ? "listen" : teachTab));
+    syncTeachResultView();
+    if (sourceState.explain === "page") refreshExplainTabKind();
+  } else if (currentView === "teach") {
+    pauseTeachAudio();
+  }
   if (panelName !== "math") stopPhoneCapture(); // don't keep polling off-screen
 
   currentView = panelName;
   saveSettings({ activeView: panelName });
   document.querySelector(".workspace-main")?.scrollTo({ top: 0, behavior: "smooth" });
+  return panelName;
 }
 
 function selectTool(name) {
@@ -1246,6 +1267,7 @@ function renderDashboardToolDetail(detail, name) {
 }
 
 function setPreferenceTab(button) {
+  if (!hasSettingsAccess()) return;
   const group = button.closest("[data-preference-group]");
   if (!group) return;
   markSettingsDirty();
@@ -1268,15 +1290,11 @@ const SOURCE_BLURBS = {
     file:       "Upload a worksheet page and work through it.",
     qr:         "Photograph a problem from a book with your phone."
   },
-  read: {
-    browser:    "Reads or teaches the page you’re on.",
-    screenshot: "Grab a paragraph or diagram from the page.",
-    file:       "Uses the same file as your Study Mission."
-  },
   explain: {
-    page:       "Explains the page you’re viewing, in simpler words.",
-    screenshot: "Drag a box around a diagram, chart, or worksheet.",
-    file:       "Explains a PDF, note, or picture you upload."
+    page: "The whole page or just a highlighted passage.",
+    screenshot: "A question, diagram, or passage from the page.",
+    file: "A worksheet, handout, or notes to work through.",
+    mission: "The notes from your current Study Mission."
   }
 };
 
@@ -1287,25 +1305,19 @@ function setSourceBlurb(elementId, tool, source) {
   if (text) el.textContent = text;
 }
 
-function setToolSource(tool, source) {
-  if (!requireSource(source)) return;
+function setToolSource(tool, source, { restore = false } = {}) {
+  if (!restore && !requireSource(source)) return;
   if (!sourceState[tool]) return;
   // Refuse a source this tool does not offer, rather than half-switching into a
   // pane that does not exist.
   if (!toolAcceptsSource(tool, source)) return;
-  // Mission (pdf) and Tutor (read) share a source so a file is never read twice
-  // -- but only the two sources they BOTH have. Screenshot is Tutor-only:
-  // Mission has no screenshot pane, so propagating it there would select a mode
-  // with nothing behind it. The old code coerced anything outside file/browser
-  // to "file", which would have silently swallowed this whole mode.
-  const shareable = source === "file" || source === "browser";
-  const shared = (tool === "pdf" || tool === "read") && shareable;
-  const groups = shared ? ["pdf", "read"] : [tool];
-  groups.forEach(group => {
-    sourceState[group] = source;
-    document.querySelectorAll(`[data-source-group="${group}"] [data-source-option]`).forEach(button => {
-      button.classList.toggle("active", button.dataset.sourceOption === source);
-    });
+  if (tool === "explain" && source === "mission" && !currentStudyPack) return;
+  const previous = sourceState[tool];
+  sourceState[tool] = source;
+  document.querySelectorAll(`[data-source-group="${tool}"] [data-source-option]`).forEach(button => {
+    const active = button.dataset.sourceOption === source;
+    button.classList.toggle("active", active);
+    if (tool === "explain") button.setAttribute("aria-pressed", String(active));
   });
   document.querySelectorAll(`[data-source-card^="${tool}-"]`).forEach(card => {
     card.classList.toggle("active", card.dataset.sourceCard === `${tool}-${source}`);
@@ -1313,26 +1325,21 @@ function setToolSource(tool, source) {
   const labelMap = { browser: "Active tab", file: "Local file", mission: "Study Mission", pdf: "Uploaded PDF", page: "Active page", screenshot: "Screenshot" };
   const status = document.querySelector(`[data-source-status="${tool}"]`);
   if (status) status.textContent = labelMap[source] || "Active tab";
-  if (shared) {
+  if (tool === "pdf") {
     hideMissionFollowup();
     updatePdfSourceMode();
-    updateTutorSourceSummary();
-    saveSettings({ pdfSource: source, readSource: source });
-    // Source changed — cancel any in-flight Tutor request and clear the player.
-    if (tutorController || tutorQueue) { cancelTutorRequest(); resetTutorPlayer(); showTutorPlayer(false); }
-    return;
   }
-  if (tool === "read") {
-    // Same housekeeping as the shared branch, minus anything touching Mission.
-    updateTutorSourceSummary();
-    if (tutorController || tutorQueue) { cancelTutorRequest(); resetTutorPlayer(); showTutorPlayer(false); }
+  if (tool === "math") {
+    updateMathSourceMode();
+    setSourceBlurb("mathSourceCopy", "math", source);
   }
-  if (tool === "math") updateMathSourceMode();
-  if (tool === "explain") updateExplainSourceMode();
-  // Math and Explain hold their blurb in the markup rather than a renderer, so
-  // set it here where the source actually changes.
-  setSourceBlurb("mathSourceCopy", "math", sourceState.math);
-  setSourceBlurb("explainSourceCopy", "explain", sourceState.explain);
+  if (tool === "explain") {
+    if (previous !== source) syncTeachResultView();
+    updateExplainSourceMode();
+    setSourceBlurb("teachSourceCopy", tool, source);
+    if (source === "page" && currentView === "teach") refreshExplainTabKind();
+    if (source === "mission") return;
+  }
   saveSettings({ [`${tool}Source`]: source });
 }
 
@@ -1384,6 +1391,18 @@ function formatMissionReadTime(seconds) {
   return `${String(minutes).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
 
+function updateMissionInputFocus() {
+  const saved = currentStudyPack && lastStudyPack?.pack === currentStudyPack ? lastStudyPack : null;
+  updateInputFocus("mission", {
+    available: Boolean(currentStudyPack),
+    visible: activeMissionStep === "study",
+    heading: "Study Mission",
+    mode: "Study",
+    source: saved?.source || currentStudyPack?.title || selectedPdfFile?.name || "Active tab",
+    detail: saved?.challenge || ""
+  });
+}
+
 function updateMissionReadUi() {
   const panel = document.getElementById("missionReadingPanel");
   const timer = document.getElementById("missionReadTimer");
@@ -1394,11 +1413,12 @@ function updateMissionReadUi() {
   if (panel) panel.hidden = !currentStudyPack || activeMissionStep !== "study";
   const missionIntro = document.getElementById("missionIntro");
   if (missionIntro) missionIntro.hidden = Boolean(currentStudyPack) || activeMissionStep !== "study";
-  if (timer) timer.textContent = formatMissionReadTime(missionReadSeconds);
+  const elapsed = missionReadElapsedMs + (missionReadStartedAt === null ? 0 : performance.now() - missionReadStartedAt);
+  if (timer) timer.textContent = formatMissionReadTime(Math.floor(elapsed / 1000));
   if (mainIdea && currentStudyPack) mainIdea.textContent = currentStudyPack.mainIdea || "Read the mission first, then turn it into practice.";
   const isRunning = Boolean(missionReadTimerId);
   if (toggle) {
-    const hasStarted = isRunning || missionReadSeconds > 0;
+    const hasStarted = missionReadStarted;
     const icon = missionReadDone || hasStarted
       ? '<path d="m5 12 4 4L19 6"/>'
       : '<path d="m9 6 9 6-9 6V6Z"/>';
@@ -1408,7 +1428,7 @@ function updateMissionReadUi() {
     toggle.disabled = missionReadDone;
   }
   if (pause) {
-    const canPause = !missionReadDone && (isRunning || missionReadSeconds > 0);
+    const canPause = !missionReadDone && missionReadStarted;
     const pauseIcon = isRunning
       ? '<path d="M7 5v14M17 5v14"/>'
       : '<path d="m9 6 9 6-9 6V6Z"/>';
@@ -1425,26 +1445,32 @@ function setMissionReadTimer(active) {
   if (missionReadTimerId) {
     clearInterval(missionReadTimerId);
     missionReadTimerId = 0;
+    missionReadElapsedMs += performance.now() - missionReadStartedAt;
+    missionReadStartedAt = null;
   }
   if (active && !missionReadDone) {
-    missionReadTimerId = setInterval(() => {
-      missionReadSeconds += 1;
-      updateMissionReadUi();
-    }, 1000);
+    missionReadStarted = true;
+    missionReadStartedAt = performance.now();
+    missionReadTimerId = setInterval(updateMissionReadUi, 1000);
   }
   updateMissionReadUi();
 }
 
 function resetMissionReading() {
   setMissionReadTimer(false);
-  missionReadSeconds = 0;
+  missionReadElapsedMs = 0;
+  missionReadStarted = false;
   missionReadDone = false;
   updateMissionReadUi();
 }
 
 function markMissionReadDone() {
+  if (!missionReadStarted || missionReadDone) return;
   missionReadDone = true;
   setMissionReadTimer(false);
+  const bucket = todaysActivityBucket();
+  bucket.readingSeconds = (bucket.readingSeconds || 0) + Math.floor(missionReadElapsedMs / 1000);
+  bumpActivity("readingSessions");
   setPdfStatus("Nice work. Flashcards and quiz are ready for practice.", "blue");
 }
 
@@ -1456,7 +1482,6 @@ function showMissionStep(step = "study") {
     button.classList.toggle("active", button.dataset.missionStep === stepName);
   });
   const panelMap = {
-    study: "pdfUploadPanel",
     cards: "missionCardsPanel",
     quiz: "missionQuizPanel"
   };
@@ -1466,6 +1491,7 @@ function showMissionStep(step = "study") {
   });
   if (stepName === "cards") renderMissionCards();
   if (stepName === "quiz") renderMissionQuiz();
+  updateMissionInputFocus();
   updateMissionReadUi();
 }
 
@@ -1499,7 +1525,7 @@ function renderMissionCards() {
     <div class="mission-card-stage">
       <div class="mission-card-shell">
         <div class="mission-flip-card ${missionCardsState.flipped ? "flipped" : ""}" aria-live="polite">
-          <div class="mission-card-side mission-card-front">
+          <div class="mission-card-side mission-card-front" ${missionCardsState.flipped ? "inert" : ""}>
             <button class="mission-card-fold" data-card-flip="true" type="button" aria-label="Flip card to reveal answer">
               <span>Flip</span>
             </button>
@@ -1509,7 +1535,7 @@ function renderMissionCards() {
             </div>
             <p class="mission-card-hint">Say your answer first, then tap the folded corner.</p>
           </div>
-          <div class="mission-card-side mission-card-back">
+          <div class="mission-card-side mission-card-back" ${missionCardsState.flipped ? "" : "inert"}>
             <button class="mission-card-fold" data-card-flip="true" type="button" aria-label="Flip card back">
               <span>Back</span>
             </button>
@@ -1714,46 +1740,27 @@ function setScreenshotStatus(text, tone = "") {
   if (!status) return;
   status.textContent = text;
   status.className = `status ${tone}`.trim();
+  updateTeachFocusStatus();
 }
 
-function renderScreenshot(src) {
-  // Tutor captures land in Tutor's own slot and its own preview box. Sharing
-  // one slot would mean a screenshot taken in one tool quietly becoming the
-  // source of the other.
-  if (regionCaptureTarget === "read") {
-    selectedTutorCapture = src;
-    renderTutorCapture(src);
-    return;
-  }
-  const preview = document.getElementById("screenshotPreview");
-  const observation = document.getElementById("screenshotObservation");
-  if (!preview || !observation) return;
+function renderScreenshot(src, { title, detail, selecting = false } = {}) {
   selectedExplainCapture = src;
-  if (!src) {
-    preview.classList.remove("captured", "selecting", "upload-error");
-    preview.innerHTML = '<span class="math-capture-icon">▧</span><div><b>Capture part of this page</b><small>Choose the area you want explained.</small></div>';
-    observation.textContent = "";
-    return;
-  }
-
-  if (preview.classList.contains("explain-input-box")) {
-    preview.classList.remove("selecting");
-    preview.classList.add("captured");
-    // Same captured-card layout as the Math tool: icon · text · image thumbnail.
-    preview.innerHTML = `
-      <span class="math-capture-icon">✓</span>
-      <div class="math-capture-text">
-        <b>Screenshot captured</b>
-        <small>Click Explain to turn the image into a simple explanation.</small>
-        <span class="math-capture-tag">Ready — click to recapture</span>
-      </div>
-      <img class="math-capture-thumb" src="${src}" alt="Captured screenshot">`;
-  } else {
-    preview.innerHTML = `<img src="${src}" alt="Captured visible tab screenshot">`;
-  }
-  observation.textContent = "Screenshot captured. KiddieGPT would identify the visible question, diagram labels, and confusing parts before offering a grade-safe explanation.";
-  setScreenshotStatus("Captured");
-  saveSettings({ lastScreenshotAt: Date.now() });
+  const preview = document.getElementById("screenshotPreview");
+  if (!preview) return;
+  preview.classList.toggle("captured", Boolean(src));
+  preview.classList.toggle("selecting", selecting);
+  preview.classList.toggle("upload-error", Boolean(detail) && !selecting);
+  const thumbnail = document.getElementById("teachCaptureThumb");
+  thumbnail.hidden = !src;
+  if (src) thumbnail.src = src;
+  else thumbnail.removeAttribute("src");
+  document.getElementById("teachCaptureIcon").hidden = Boolean(src);
+  document.getElementById("teachCaptureCaption").textContent = src ? "Screenshot ready" : "Screenshot";
+  document.getElementById("teachCaptureTitle").textContent = title || (src ? "Captured area" : "Capture part of the page");
+  document.getElementById("teachCaptureDetail").textContent = detail || (src ? "" : "One paragraph, diagram, or question.");
+  const button = document.getElementById("teachCaptureButton");
+  button.disabled = selecting;
+  button.querySelector("span").textContent = selecting ? "Selecting area..." : src ? "Capture again" : "Capture area";
 }
 
 function updateSettingsStatus(message, tone = "") {
@@ -1793,6 +1800,8 @@ function updateSaveButtonState() {
 }
 
 async function saveSettingsForm() {
+  const token = portalToken;
+  if (!hasSettingsAccess(token)) return;
   const keyInput = document.getElementById("openaiApiKeyInput");
   // The demo-key UI was removed; the key now comes from local-settings/portal.
   // Only touch OpenAI settings when that UI is actually present (dev builds).
@@ -1810,6 +1819,7 @@ async function saveSettingsForm() {
   // values currently on screen. Idempotent, but it is a real write rather than
   // a message pretending one happened.
   const data = await getSettings();
+  if (!hasSettingsAccess(token)) return;
   await saveSettings({
     explanationStyle: data.explanationStyle,
     mathAnswerGate: data.mathAnswerGate,
@@ -1974,11 +1984,11 @@ function resolveSpeechModel() {
   return TutorVoice.resolveSpeechModel(portalSession, globalThis.KIDDIEGPT_LOCAL_SETTINGS || {});
 }
 
-async function callOpenAISpeech({ settings, text, voice, gradeBand = "6-8", mode = "read", signal }) {
+async function callOpenAISpeech({ settings, text, voice, gradeBand = "6-8", mode = "read", signal, sourceKind = currentSourceKind("teach") }) {
   const ownerSignal = settings.learningSignal;
   const requestToken = portalToken;
   ownerSignal?.throwIfAborted();
-  if (!requireSource(currentSourceKind())) throw new PortalError("source_disabled", 403);
+  if (!requireSource(sourceKind)) throw new PortalError("source_disabled", 403);
   // All AI goes through the portal proxy so usage/tokens are recorded and the
   // OpenAI key stays server-side.
   // Screen what will be spoken aloud before generating audio.
@@ -2016,7 +2026,7 @@ async function callOpenAISpeech({ settings, text, voice, gradeBand = "6-8", mode
     },
     body: JSON.stringify({
       text,
-      sourceKind: currentSourceKind(),
+      sourceKind,
       voice: useVoice,
       gradeBand,
       mode: speechMode,
@@ -2525,7 +2535,9 @@ function renderPortalGate(mode, message) {
           openSignupTab(email);
           return;
         }
-        status.textContent = error?.name === "AbortError"
+        status.textContent = error?.code === "otp_delivery_unavailable"
+          ? "We couldn't send your code right now. Try again or sign in with your password."
+          : error?.name === "AbortError"
           ? "Sending took too long. Please try again."
           : friendlyError(error) || "Could not send the code.";
         reportIssue("login_failed", "OTP request failed: " + (friendlyError(error) || "unknown"), { email });
@@ -2649,10 +2661,7 @@ function setTutorStatus(message, tone = "") {
   if (!status) return;
   status.textContent = message;
   status.className = tone;
-}
-
-function tutorSourceMode() {
-  return sourceState.read || "mission";
+  updateTeachFocusStatus();
 }
 
 function splitTutorSentences(text) {
@@ -2662,60 +2671,241 @@ function splitTutorSentences(text) {
   return parts.map(part => part.trim()).filter(Boolean);
 }
 
-// Mirrors Mission's zone. Tutor had no file input at all -- picking a file
-// meant going to Study Mission first, which is not something a student would
-// guess from a panel headed "Local file".
-function renderTutorFilePill() {
-  const body = document.getElementById("tutorFileSourceBody");
-  if (body) body.hidden = tutorSourceMode() !== "file";
-  const name = document.getElementById("readFileName");
-  const hint = document.getElementById("readFileHint");
-  const clear = document.getElementById("readClearButton");
-  if (name) name.textContent = selectedPdfFile ? selectedPdfFile.name : "Choose a file or drag & drop it here";
-  if (hint) hint.textContent = selectedPdfFile
-    ? (currentStudyPack
-        // Worth saying: this file is already processed, so Tutor reuses it.
-        ? `${formatBytes(selectedPdfFile.size)} \u00b7 study mission built \u2014 reused here, no extra tokens`
-        : `${formatBytes(selectedPdfFile.size)} \u00b7 ready to read`)
-    : `PDF up to ${toolLimit("tutor", "pdfPages")} pages, TXT, JPG, or PNG \u00b7 up to ${formatBytes(toolLimit("tutor", "fileBytes"))}`;
-  if (clear) clear.hidden = !selectedPdfFile;
+function pauseTeachAudio() {
+  if (tutorQueue) tutorQueue.pause();
+  else document.getElementById("tutorAudioPlayer")?.pause();
 }
 
-async function updateTutorSourceSummary() {
-  const ownerSignal = learningController.signal;
-  const title = document.getElementById("tutorSourceTitle");
-  const copy = document.getElementById("tutorSourceCopy");
-  const summary = document.getElementById("tutorSourceSummary");
-  const mode = tutorSourceMode();
-  renderTutorFilePill();
-  const shotBody = document.getElementById("tutorShotSourceBody");
-  if (shotBody) shotBody.hidden = mode !== "screenshot";
-  // Title is "Tutor Mode" and does not move. This blurb says where the words
-  // come from; the one under the Read along / Teach me toggle says what happens
-  // to them, so the two do not repeat each other.
-  setSourceBlurb("tutorSourceCopy", "read", mode);
-  if (!summary) return;
-  // Screenshot and Local file each have an input pane that already states its
-  // own condition -- the drop zone shows the filename, the capture box shows
-  // the thumbnail. The card repeated that a second time, and in file mode
-  // repeated the Browse button too. Active tab has no pane, so there the card
-  // is the only thing describing what will be read, and it stays.
-  if (mode !== "browser") { summary.hidden = true; summary.innerHTML = ""; return; }
-  summary.hidden = false;
-  summary.innerHTML = `<i class="tutor-src-icon">◷</i><div><b>Reading the active tab…</b><small>Checking the page you have open.</small></div>`;
-  try {
-    const context = await getActiveTabContext();
-    if (ownerSignal.aborted) return;
-    if (!context.usable) {
-      summary.innerHTML = `<i class="tutor-src-icon">!</i><div><b>Can't read this tab</b><small>${escapeHtml(activeTabIssueMessage(context.reason))}</small></div>`;
-      return;
-    }
-    const snippet = (context.text || "").slice(0, 150).trim();
-    summary.innerHTML = `<i class="tutor-src-icon">▤</i><div><b>${escapeHtml(context.title || "Active tab")}</b><small>${escapeHtml(snippet ? snippet + "…" : "KiddieGPT will read the page text.")}</small></div>`;
-  } catch {
-    if (ownerSignal.aborted) return;
-    summary.innerHTML = `<i class="tutor-src-icon">▤</i><div><b>Active tab</b><small>KiddieGPT will read the page text when you generate.</small></div>`;
+function setTeachTab(tab) {
+  teachTab = tab === "listen" ? "listen" : "read";
+  document.querySelectorAll("[data-teach-tab]").forEach(button => {
+    const selected = teachTab === button.dataset.teachTab;
+    button.setAttribute("aria-selected", String(selected));
+    button.tabIndex = selected ? 0 : -1;
+    const panel = document.getElementById(button.getAttribute("aria-controls"));
+    if (panel) panel.hidden = !selected;
+  });
+  document.querySelectorAll("[data-teach-action]").forEach(control => {
+    control.hidden = control.dataset.teachAction !== teachTab;
+  });
+  if (teachTab === "read") pauseTeachAudio();
+  renderExplainFilePill();
+  updateTeachInputDisclosure();
+}
+
+const inputFocusControls = new Map();
+
+function initInputFocusControls() {
+  const template = document.getElementById("inputFocusTemplate");
+  if (!template) return;
+  document.querySelectorAll("[data-focus-input]").forEach(input => {
+    const tool = input.dataset.focusInput;
+    const fragment = template.content.cloneNode(true);
+    const parts = {};
+    fragment.querySelectorAll("[data-focus-part]").forEach(node => {
+      const name = node.dataset.focusPart;
+      node.id = `${tool}Input${name}`;
+      parts[name] = node;
+    });
+    const control = { input, parts, available: false, visible: true, collapsed: false,
+      afterRender: tool === "teach" ? updateTeachFocusStatus : null };
+    parts.Toggle.setAttribute("aria-controls", input.id);
+    parts.Toggle.addEventListener("click", () => {
+      if (!control.available || !control.visible) return;
+      control.collapsed = !control.collapsed;
+      renderInputFocus(control);
+    });
+    input.after(fragment);
+    inputFocusControls.set(tool, control);
+  });
+}
+
+function updateInputFocus(tool, { available, visible = true, heading, mode, source, detail = "" }) {
+  const control = inputFocusControls.get(tool);
+  if (!control) return;
+  Object.assign(control, { available, visible, heading, mode, source, detail });
+  if (!available) control.collapsed = false;
+  renderInputFocus(control);
+}
+
+function renderInputFocus(control) {
+  const { parts, input, available, visible } = control;
+  const collapsed = visible && available && control.collapsed;
+  input.hidden = !visible || collapsed;
+  parts.Divider.hidden = !visible || !available;
+  parts.Summary.hidden = !collapsed;
+  if (collapsed) {
+    parts.SummaryHeading.textContent = control.heading;
+    parts.SummaryMode.textContent = control.mode;
+    parts.SummaryTitle.textContent = control.source;
+    parts.SummaryTitle.title = control.source;
+    parts.SummaryDetail.textContent = control.detail;
   }
+  const label = collapsed ? "Expand input" : "Collapse input";
+  parts.Toggle.setAttribute("aria-expanded", String(!collapsed));
+  parts.Toggle.setAttribute("aria-label", label);
+  parts.Toggle.title = label;
+  control.afterRender?.();
+}
+
+function updateTeachFocusStatus() {
+  const status = document.getElementById("teachFocusStatus");
+  if (!status) return;
+  const collapsed = document.getElementById("teachInputDetails")?.hidden;
+  const current = document.getElementById(teachTab === "listen" ? "tutorStatus" : "screenshotStatus");
+  status.textContent = collapsed && current?.classList.contains("warn") ? current.textContent : "";
+  status.hidden = !status.textContent;
+}
+
+function updateTeachInputDisclosure() {
+  const output = teachTab === "listen" ? document.getElementById("tutorPlayerPanel")
+    : document.querySelector("#teachReadPanel .explain-answer-sheet");
+  const source = sourceState.explain;
+  let title, detail;
+  if (source === "file") {
+    title = selectedExplainFile?.name || "Local file";
+    detail = selectedExplainFile ? "Local file" : "";
+  } else if (source === "screenshot") {
+    title = "Screenshot";
+    detail = "Captured area";
+  } else if (source === "mission") {
+    title = currentStudyPack?.title || "Study Mission";
+    detail = title === "Study Mission" ? "Study notes" : "Study Mission";
+  } else {
+    title = document.getElementById("explainPageTitle")?.textContent || "Active page";
+    detail = explainPageSelect ? "Selected text" : "Whole page";
+  }
+  updateInputFocus("teach", {
+    available: output?.hidden === false, heading: "Teach Me",
+    mode: teachTab === "listen" ? "Listen" : "Read", source: title, detail
+  });
+}
+
+// Keep a small, in-memory history for this student only. A file, capture, or
+// mission uses one slot; pages are separate by URL and text selection.
+function teachSourceKey() {
+  const source = sourceState.explain;
+  if (source !== "page") return source;
+  return JSON.stringify([source, explainTab?.url || "", explainPageSelect ? (explainTab?.selection || "") : null]);
+}
+
+function teachResult(create = false) {
+  if (!teachResultKey) teachResultKey = teachSourceKey();
+  let entry = teachResults.get(teachResultKey);
+  if (create && !entry) entry = { audio: {} };
+  if (entry) {
+    teachResults.delete(teachResultKey);
+    teachResults.set(teachResultKey, entry);
+    if (teachResults.size > 6) teachResults.delete(teachResults.keys().next().value);
+  }
+  return entry;
+}
+
+function syncTeachResultView() {
+  const key = teachSourceKey();
+  if (key === teachResultKey) return;
+  resetTeachSourceOutput();
+  teachResultKey = key;
+  renderTutorRefreshControl();
+  if (!sourceAllowed(currentSourceKind("teach"))) return;
+  const entry = teachResult();
+  if (entry?.written) renderTeachWrittenResult(entry);
+  restoreTutorResult();
+}
+
+function clearTeachResults(source = "") {
+  if (source) teachResults.delete(source);
+  else teachResults.clear();
+  if (!source || source === teachResultKey || (!teachResultKey && source === sourceState.explain)) {
+    resetTeachSourceOutput();
+  }
+  if (!source) teachResultKey = "";
+}
+
+function resetTeachSourceOutput() {
+  if (regionCaptureTarget === "explain" && regionCaptureRequest) {
+    regionCaptureRequest = "";
+    renderScreenshot(selectedExplainCapture);
+  }
+  teachSourceController.abort();
+  teachSourceController = new AbortController();
+  showExplainResult(false);
+  const observation = document.getElementById("screenshotObservation");
+  if (observation) observation.textContent = "";
+  for (const id of ["explainFollowupPanel", "explainFollowupAnswer"]) {
+    const node = document.getElementById(id);
+    if (node) node.hidden = true;
+    if (node && id === "explainFollowupAnswer") node.textContent = "";
+  }
+  const input = document.getElementById("explainFollowupInput");
+  if (input) input.value = "";
+  const button = document.getElementById("explainButton");
+  if (button) { button.disabled = false; button.textContent = "Explain"; }
+  setScreenshotStatus("");
+  cancelTutorRequest();
+  resetTutorPlayer();
+  showTutorPlayer(false);
+  setTutorStatus("");
+}
+
+function showExplainResult(show) {
+  const intro = document.getElementById("explainIntro");
+  const explanation = document.querySelector(".explain-answer-sheet");
+  if (intro) intro.hidden = show;
+  if (explanation) explanation.hidden = !show;
+  updateTeachInputDisclosure();
+}
+
+function renderTeachWrittenResult(entry) {
+  document.getElementById("screenshotObservation").textContent = entry.written.explanation;
+  showExplainResult(true);
+  const panel = document.getElementById("explainFollowupPanel");
+  const answer = document.getElementById("explainFollowupAnswer");
+  panel.hidden = !entry.followup;
+  answer.hidden = !entry.followup;
+  if (entry.followup) renderTeachFollowup(answer, entry.followup);
+}
+
+function suspendTutorResult() {
+  cancelTutorRequest();
+  resetTutorPlayer();
+  showTutorPlayer(false);
+  setTutorStatus("");
+}
+
+function showSavedTutorResult(recording) {
+  tutorLessonSession = recording.lesson || null;
+  if (tutorLessonSession) {
+    tutorLessonSession.pending = false;
+    showTutorLessonChapter(tutorLessonSession, tutorLessonSession.index);
+  } else {
+    startTutorQueue(recording.segments, recording.title);
+  }
+}
+
+function restoreTutorResult() {
+  if (!tutorVoiceAvailable() || !sourceAllowed(currentSourceKind("teach"))) return;
+  const recording = teachResult()?.audio[tutorMode];
+  if (!recording || recording.gradeBand !== tutorGradeBand ||
+      (tutorMode === "explain" && recording.minutes !== tutorLessonMinutes)) return;
+  showSavedTutorResult(recording);
+}
+
+function updateTeachMissionOption() {
+  const option = document.getElementById("teachMissionSourceOption");
+  if (option) option.hidden = !currentStudyPack;
+  const title = document.getElementById("teachMissionTitle");
+  if (title) title.textContent = currentStudyPack?.title || "Study Mission";
+  if (!currentStudyPack) {
+    teachResults.delete("mission");
+    if (sourceState.explain === "mission") setToolSource("explain", "page", { restore: true });
+  }
+}
+
+function openTeachFromMission() {
+  if (!currentStudyPack || showPanel("teach", { tab: "listen" }) !== "teach") return;
+  setToolSource("explain", "mission");
+  setTutorMode("explain");
 }
 
 // The Start button holds an icon beside its text, so nothing may assign
@@ -2746,14 +2936,14 @@ function setTutorMode(mode) {
   const voiceOn = tutorVoiceAvailable();
   if (!voiceOn && tutorMode === "read") tutorMode = "explain";
   if (previous !== tutorMode) {
-    cancelTutorRequest();
-    resetTutorPlayer();
-    showTutorPlayer(false);
-    setTutorStatus("");
+    suspendTutorResult();
+    restoreTutorResult();
   }
   document.querySelectorAll("[data-tutor-mode]").forEach(card => {
     const isRead = card.dataset.tutorMode === "read";
-    card.classList.toggle("active", card.dataset.tutorMode === tutorMode);
+    const selected = card.dataset.tutorMode === tutorMode;
+    card.classList.toggle("active", selected);
+    card.setAttribute("aria-pressed", String(selected));
     card.disabled = isRead && !voiceOn;
     card.title = (isRead && !voiceOn) ? "Tutor voice is turned off for this account." : "";
   });
@@ -2785,6 +2975,18 @@ function updateTutorLengthUi() {
   el.querySelectorAll("[data-tutor-minutes]").forEach(button => {
     button.setAttribute("aria-pressed", String(Number(button.dataset.tutorMinutes) === tutorLessonMinutes));
   });
+  renderTutorRefreshControl();
+}
+
+function renderTutorRefreshControl() {
+  const refresh = document.getElementById("tutorRefreshButton");
+  if (!refresh) return;
+  const saved = teachResults.get(teachResultKey)?.audio.explain;
+  const lengthChanged = (saved?.minutes ?? TutorVoice.DEFAULT_LESSON_MINUTES) !== tutorLessonMinutes;
+  refresh.hidden = tutorMode !== "explain" || (!saved?.lesson && !lengthChanged) || !tutorVoiceAvailable() ||
+    !sourceAllowed(currentSourceKind("teach"));
+  refresh.dataset.lengthChanged = String(lengthChanged);
+  refresh.disabled = Boolean(document.getElementById("tutorGenerateButton")?.disabled);
 }
 
 function setTutorLessonMinutes(value) {
@@ -2793,10 +2995,8 @@ function setTutorLessonMinutes(value) {
   if (minutes === tutorLessonMinutes) return;
   tutorLessonMinutes = minutes;
   saveSettings({ tutorLessonMinutes: minutes });
-  cancelTutorRequest();
-  resetTutorPlayer();
-  showTutorPlayer(false);
-  setTutorStatus("");
+  suspendTutorResult();
+  restoreTutorResult();
   updateTutorLengthUi();
 }
 
@@ -2827,11 +3027,9 @@ function studyPackKey({ useFileSource, file, url, challenge, gradeBand }) {
   return source ? `${source}|${challenge}|${gradeBand}` : "";
 }
 
-// Read a file's text once, cache it, and reuse it for Tutor + Mission (no double read).
-// shared=false for a tool that has its own file. Mission and Tutor deliberately
-// share one source so nothing is read twice; Explain must not join that, or
-// picking a file in Explain would silently replace the file Tutor is reading.
-async function getSharedFileText(file, settings, { shared = true } = {}) {
+// Study Mission keeps its extraction cache; Teach Me caches its own content
+// against the current source so the Read and Listen tabs can reuse it.
+async function getSharedFileText(file, settings, { shared = true, sourceKind, signal } = {}) {
   const key = studyFileKey(file);
   if (shared && currentSourceKey === key && currentSourceText) {
     return { label: currentSourceLabel || file.name, text: currentSourceText };
@@ -2846,6 +3044,8 @@ async function getSharedFileText(file, settings, { shared = true } = {}) {
   const result = await callOpenAIJson({
     settings,
     operation: "read-source",
+    sourceKind,
+    signal,
     parts: [part],
     instructions: "You are KiddieGPT. Read the study source and return its readable text so a student can hear it. Return only valid JSON." + UNTRUSTED_CONTENT_GUARD,
     text: `Return JSON with a title string and a text string. text is the main readable passage or notes in the original words, cleaned of page numbers and clutter, up to about 1500 words. Filename: ${file.name}`
@@ -2861,63 +3061,65 @@ async function getSharedFileText(file, settings, { shared = true } = {}) {
   return { label, text };
 }
 
-async function getTutorReadAloudText() {
-  const ownerSignal = learningController.signal;
-  if (tutorSourceMode() === "screenshot") {
-    const shot = await getTutorCaptureText();
-    return { label: shot.label, text: (shot.text || "").slice(0, toolLimit("tutor", "readChars")),
-             issue: shot.text ? "" : "empty" };
+async function getTeachSource(settings, signal) {
+  const mode = sourceState.explain;
+  const sourceKind = currentSourceKind("teach");
+  if (!requireSource(sourceKind)) return { issue: "source_disabled", text: "" };
+  if (mode === "mission") return { label: currentStudyPack?.title || "Study Mission", text: getCurrentStudyPackText() };
+  const entry = teachResult(true);
+  if (entry.sourceText && mode !== "page") return entry.sourceText;
+
+  let source;
+  if (mode === "file") {
+    if (!selectedExplainFile) return { issue: "no_file", text: "" };
+    source = await getSharedFileText(selectedExplainFile, settings, { shared: false, sourceKind, signal });
+  } else if (mode === "screenshot") {
+    if (!selectedExplainCapture) return { issue: "no_screenshot", text: "" };
+    const result = await callOpenAIJson({
+      settings, operation: "read-source", signal, sourceKind,
+      parts: [{ type: "input_image", image_url: selectedExplainCapture }],
+      text: "Return the title and readable text of this screenshot in its original words and reading order."
+    });
+    source = { label: result.title || "Screenshot", text: result.text || "" };
+  } else {
+    // A page can change without navigating. Reading it locally is cheap;
+    // compare the actual content before deciding whether to reuse an answer.
+    const context = await getActiveTabContext({ mode: explainPageSelect ? "selection" : "page" });
+    if (!context.usable) return { issue: context.reason, text: "" };
+    source = { label: context.title || "Active page", text: context.text || "", url: context.url };
   }
-  if (tutorSourceMode() === "file") {
-    if (!selectedPdfFile) return { label: "Local file", text: "" };
-    const settings = await getOpenAISettings();
-    if (!settings) return { label: "Local file", text: "" };
-    const source = await getSharedFileText(selectedPdfFile, settings);
-    return { label: source.label, text: (source.text || "").slice(0, toolLimit("tutor", "readChars")) };
-  }
-  const context = await getActiveTabContext();
-  ownerSignal.throwIfAborted();
-  if (!context.usable) return { label: context.title || "Active tab", text: "", issue: context.reason };
-  currentSourceKey = `tab:${context.url}`;
-  currentSourceLabel = context.title || "Active tab";
-  currentSourceText = context.text || "";
-  return { label: currentSourceLabel, text: (context.text || "").slice(0, toolLimit("tutor", "readChars")) };
+
+  signal?.throwIfAborted();
+  if (source.text && mode !== "page") entry.sourceText = source;
+  return source;
 }
 
-// A screenshot is pixels; both Tutor modes need words. Read along has to speak
-// the actual text, and Teach me writes its lesson from it, so the image is
-// transcribed once here and the result feeds whichever mode is active.
-async function getTutorCaptureText() {
-  if (!selectedTutorCapture) return { label: "Screenshot", text: "" };
-  const settings = await getOpenAISettings();
-  if (!settings) return { label: "Screenshot", text: "" };
-  const result = await callOpenAIJson({
-    settings,
-    operation: "read-source",
-    parts: [{ type: "input_image", image_url: selectedTutorCapture }],
-    instructions: "You are KiddieGPT. Read the text in this image exactly as written and return it. Do not summarise, explain, or add anything. Return only valid JSON." + UNTRUSTED_CONTENT_GUARD,
-    text: "Return JSON with a title string and a text string. text is the readable text in the image, in reading order, in its original words."
-  });
-  return { label: result.title || "Screenshot", text: result.text || "" };
+function teachSourceIssueMessage(issue) {
+  if (issue === "no_file") return "Choose a file first.";
+  if (issue === "no_screenshot") return "Capture part of the page first.";
+  return activeTabIssueMessage(issue || "empty");
 }
 
-async function getTutorExplainSource() {
-  if (tutorSourceMode() === "screenshot") {
-    const shot = await getTutorCaptureText();
-    return { label: shot.label, text: (shot.text || "").slice(0, toolLimit("tutor", "sourceChars")),
-             issue: shot.text ? "" : "empty" };
+async function getTutorReadAloudText(settings, signal) {
+  const source = await getTeachSource(settings, signal);
+  return { ...source, text: source.text.slice(0, toolLimit("tutor", "readChars")) };
+}
+
+async function getTutorExplainSource(settings, signal) {
+  // A diagram may not have enough text for OCR. Use the visual explanation
+  // in a tutor lesson and reserve verbatim transcription for Read Aloud.
+  if (sourceState.explain === "screenshot" && selectedExplainCapture) {
+    const entry = teachResult(true);
+    if (!entry.visualExplanation) {
+      const explanation = await requestTeachExplanation(settings, "Explain the attached screenshot or diagram.",
+        [{ type: "input_image", image_url: selectedExplainCapture }], signal);
+      signal?.throwIfAborted();
+      entry.visualExplanation = explanation;
+    }
+    return { label: "Screenshot", text: entry.visualExplanation };
   }
-  if (tutorSourceMode() === "file") {
-    if (currentStudyPack) return { label: "Study mission", text: getCurrentStudyPackText() };
-    if (!selectedPdfFile) return { label: "Local file", text: "" };
-    const settings = await getOpenAISettings();
-    if (!settings) return { label: "Local file", text: "" };
-    const source = await getSharedFileText(selectedPdfFile, settings);
-    return { label: source.label, text: (source.text || "").slice(0, toolLimit("tutor", "sourceChars")) };
-  }
-  const context = await getActiveTabContext();
-  if (!context.usable) return { label: context.title || "Active tab", text: "", issue: context.reason };
-  return { label: context.title || "Active tab", text: `Title: ${context.title}\nText: ${(context.text || "").slice(0, toolLimit("tutor", "sourceChars"))}` };
+  const source = await getTeachSource(settings, signal);
+  return { ...source, text: source.text.slice(0, toolLimit("tutor", "sourceChars")) };
 }
 
 function showTutorPlayer(show) {
@@ -2925,6 +3127,7 @@ function showTutorPlayer(show) {
   const intro = document.getElementById("tutorIntro");
   if (player) player.hidden = !show;
   if (intro) intro.hidden = show;
+  updateTeachInputDisclosure();
 }
 
 function formatTutorTime(seconds) {
@@ -3056,27 +3259,18 @@ async function generateTutorVoiceLegacy() {
     const gradeBand = settings.gradeBand || "6-8";
     let transcript = "";
     let title = "";
+    const source = await getTutorSource(tutorMode, settings, teachSourceController.signal);
+    if (source.blocked) { setTutorStatus(source.message, "warn"); return; }
     if (tutorMode === "read") {
-      const source = await getTutorReadAloudText();
-      transcript = (source.text || "").slice(0, toolLimit("tutor", "readChars"));
+      transcript = source.text;
       title = source.label;
-      if (!transcript || transcript.trim().length < 4) {
-        setTutorStatus(tutorSourceMode() === "file"
-          ? "Choose a file to read, or switch to Active tab."
-          : activeTabIssueMessage(source.issue || "empty"), "warn");
-        return;
-      }
     } else {
-      const source = await getTutorExplainSource();
-      if (tutorSourceMode() === "browser" && (!source.text || source.text.trim().length < 4)) {
-        setTutorStatus(activeTabIssueMessage(source.issue || "empty"), "warn");
-        return;
-      }
       // 9-12 is a real band — use its own cap instead of bucketing it into 6-8.
       const words = `up to about ${TutorVoice.effectiveExplainMaxWords(portalSession, gradeBand, "standard")}`;
       const result = await callOpenAIJson({
         settings,
         operation: "tutor-lesson",
+        sourceKind: currentSourceKind("teach"),
         instructions: `You are KiddieGPT Tutor Mode for a grade ${gradeBand} student. Create a spoken lesson about the source. Sound like a calm, warm teacher, not a textbook. Do not read the source word for word; teach it in your own simple words, section by section.${explanationStyleNote(settings)} Return only valid JSON.${UNTRUSTED_CONTENT_GUARD}`,
         text: `Source: ${source.label}\n${source.text}\nReturn JSON with title string and script string. The script should be ${words} words, walk through the whole source in grade ${gradeBand} language, add a memory trick or two, and end with one recall question. Only make it long if the source has enough to cover; do not pad or repeat.`
       });
@@ -3198,6 +3392,7 @@ function cancelTutorRequest() {
     setTutorButtonLabel("Start");
   }
   renderTutorChapterNav();
+  renderTutorRefreshControl();
 }
 
 // ---- Telemetry (one compact event per request; never source/transcript text) -
@@ -3216,28 +3411,30 @@ function resetTutorPlayer() {
 }
 
 // ---- Source acquisition (reuses existing extractors) -------------------------
-async function getTutorSource(mode) {
-  if (mode === "read") {
-    const s = await getTutorReadAloudText();
-    if (!s.text || s.text.trim().length < 4) {
-      return { blocked: true, message: tutorSourceMode() === "file"
-        ? "Choose a file to read, or switch to Active tab."
-        : activeTabIssueMessage(s.issue || "empty") };
+async function getTutorSource(mode, settings, signal) {
+  if (!requireSource(currentSourceKind("teach"))) {
+    return { blocked: true, message: SOURCE_LOCK_MESSAGE };
+  }
+  if (sourceState.explain === "file" && selectedExplainFile) {
+    if (selectedExplainFile.size > toolLimit("tutor", "fileBytes")) {
+      return { blocked: true, message: `Choose a file under ${formatBytes(toolLimit("tutor", "fileBytes"))} to listen.` };
     }
-    return { label: s.label, text: s.text };
+    if (fileKindLabel(selectedExplainFile) === "PDF") {
+      const { reliable, pages } = await inspectPdf(selectedExplainFile);
+      signal?.throwIfAborted();
+      const cap = toolLimit("tutor", "pdfPages");
+      if (reliable && pages > cap) return { blocked: true, message: `Choose a PDF with up to ${cap} pages to listen.` };
+    }
   }
-  const s = await getTutorExplainSource();
-  if (tutorSourceMode() === "browser" && (!s.text || s.text.trim().length < 4)) {
-    return { blocked: true, message: activeTabIssueMessage(s.issue || "empty") };
+  const source = await (mode === "read" ? getTutorReadAloudText(settings, signal) : getTutorExplainSource(settings, signal));
+  if (!source.text || source.text.trim().length < 4) {
+    return { blocked: true, message: teachSourceIssueMessage(source.issue) };
   }
-  if (!s.text || s.text.trim().length < 4) {
-    return { blocked: true, message: "Choose a file, or open a readable page first." };
-  }
-  return { label: s.label, text: s.text };
+  return source;
 }
 
 // Generate only the selected chapter, and reuse its transcript on a retry.
-async function buildTutorChapter({ settings, gradeBand, normalizedSource, label, availableMs, signal, telemetry }) {
+async function buildTutorChapter({ settings, gradeBand, normalizedSource, label, availableMs, signal, telemetry, regenerate = false }) {
   const config = TutorVoice.buildChapterConfig(portalSession, gradeBand, availableMs, normalizedSource);
   const cap = config.targetWords;
   const lessonModel = settings.openaiModel || MODELS.defaultText;
@@ -3248,7 +3445,7 @@ async function buildTutorChapter({ settings, gradeBand, normalizedSource, label,
     normalizedSourceText: JSON.stringify([label, cap, normalizedSource]), gradeBand, tutorMode: "chapter",
     lessonPromptVersion: promptVersion, lessonModel, tutorConfigVersion: cfgVer
   });
-  const cached = await idbGet(TUTOR_STORE_TRANSCRIPTS, key);
+  const cached = regenerate ? null : await idbGet(TUTOR_STORE_TRANSCRIPTS, key);
   if (cached && cached.transcript) {
     telemetry.transcriptCacheHit = true;
     return { transcript: cached.transcript, title: cached.title || label, lessonModel };
@@ -3260,11 +3457,13 @@ async function buildTutorChapter({ settings, gradeBand, normalizedSource, label,
     const result = await callOpenAIJson({
       settings,
       operation: "tutor-chapter",
+      sourceKind: currentSourceKind("teach"),
       signal,
       chapterWords: cap,
       model: lessonModel,
       instructions: TutorVoice.LESSON_SYSTEM_INSTRUCTION + UNTRUSTED_CONTENT_GUARD + (attempt ? " The previous draft was rejected: be concise, no tables, include one recall question." : ""),
-      text: TutorVoice.buildLessonUserPayload(label, normalizedSource.slice(0, toolLimit("tutor", "sourceChars")), config)
+      text: TutorVoice.buildLessonUserPayload(label, normalizedSource.slice(0, toolLimit("tutor", "sourceChars")), config) +
+        (regenerate ? "\nUse a fresh way to explain this section, with a different example when the source supports it." : "")
     });
     transcript = String(result.script || "").trim();
     title = result.title || label;
@@ -3487,11 +3686,18 @@ function generateTutorVoice() {
   return TUTOR_VOICE_V2 ? generateTutorVoiceV2() : generateTutorVoiceLegacy();
 }
 
-async function generateTutorVoiceV2(lesson = null) {
+async function generateTutorVoiceV2(lesson = null, { regenerate = false } = {}) {
   const button = document.getElementById("tutorGenerateButton");
   if (button?.disabled || (lesson && (lesson !== tutorLessonSession || lesson.pending || !tutorLessonHasMore(lesson)))) return;
-  const setBusy = (busy, label) => { if (!button) return; button.disabled = busy; setTutorButtonLabel(label); };
+  if (!requireSource(currentSourceKind("teach"))) return;
+  const setBusy = (busy, label) => {
+    if (!button) return;
+    button.disabled = busy;
+    setTutorButtonLabel(label);
+    renderTutorRefreshControl();
+  };
   const mode = tutorMode;
+  if (regenerate && (lesson || mode !== "explain")) return;
   const initial = !lesson;
   const t0 = performance.now();
   const telemetry = {
@@ -3502,9 +3708,7 @@ async function generateTutorVoiceV2(lesson = null) {
   };
 
   if (initial) {
-    tutorLessonSession = null;
-    resetTutorPlayer();
-    showTutorPlayer(false);
+    pauseTeachAudio();
   } else {
     lesson.pending = true;
   }
@@ -3519,12 +3723,15 @@ async function generateTutorVoiceV2(lesson = null) {
     if (!settings) { setTutorStatus("Sign in to generate a lesson.", "warn"); return; }
     const gradeBand = TutorVoice.normalizeBand(settings.gradeBand || "6-8");
     const voice = resolveVoice(settings.studentVoice);
+    const entry = teachResult(true);
+    const minutes = mode === "explain" ? tutorLessonMinutes : null;
+    const audioKey = JSON.stringify([gradeBand, voice, minutes, telemetry.speechModel, TutorVoice.tutorConfigVersion(portalSession)]);
     tutorGradeBand = gradeBand;
     telemetry.gradeBand = gradeBand;
 
     let source = "", title = lesson?.label || "";
     if (initial) {
-      const rawSource = await getTutorSource(mode);
+      const rawSource = await getTutorSource(mode, settings, signal);
       if (signal.aborted) { telemetry.canceled = true; return; }
       if (rawSource.blocked) { setTutorStatus(rawSource.message, "warn"); return; }
       title = rawSource.label;
@@ -3532,11 +3739,15 @@ async function generateTutorVoiceV2(lesson = null) {
       if (source.length < 4) {
         setTutorStatus("Couldn't find readable text to use. Try another page.", "warn"); return;
       }
+      const saved = entry.audio[mode];
+      if (!regenerate && saved?.key === audioKey && saved.source === source && saved.sourceLabel === title) {
+        showSavedTutorResult(saved);
+        setTutorStatus("Ready to play.", "blue");
+        return;
+      }
       if (mode === "explain") {
-        const minutes = tutorLessonMinutes;
         const sources = TutorVoice.planTutorChapters(source.slice(0, toolLimit("tutor", "sourceChars")), minutes);
-        lesson = { label: title, minutes, sources, ready: [], index: 0, generatedMs: 0, pending: true };
-        tutorLessonSession = lesson;
+        lesson = { label: title, minutes, sources, ready: [], index: 0, generatedMs: 0, pending: true, regenerate };
       }
     }
 
@@ -3548,7 +3759,10 @@ async function generateTutorVoiceV2(lesson = null) {
       telemetry.chapter = index + 1;
       telemetry.sourceCharacterCount = chapterSource.length;
       const availableMs = Math.min(5 * 60000, lesson.minutes * 60000 - lesson.generatedMs);
-      const built = await buildTutorChapter({ settings, gradeBand, normalizedSource: chapterSource, label: title, availableMs, signal, telemetry });
+      const built = await buildTutorChapter({
+        settings, gradeBand, normalizedSource: chapterSource, label: title, availableMs,
+        signal, telemetry, regenerate: lesson.regenerate
+      });
       if (signal.aborted) { telemetry.canceled = true; return; }
       if (!built?.transcript) { setTutorStatus("Couldn't write a lesson from that source. Try another page.", "warn"); return; }
       transcript = built.transcript;
@@ -3569,14 +3783,20 @@ async function generateTutorVoiceV2(lesson = null) {
     if (!synth?.segments.length) { setTutorStatus("Could not generate audio. Please try again.", "warn"); return; }
 
     if (lesson) {
-      if (lesson !== tutorLessonSession) return;
+      if (!initial && lesson !== tutorLessonSession) return;
+      tutorLessonSession = lesson;
       lesson.ready.push({ segments: synth.segments, title });
       lesson.generatedMs += synth.segments.reduce((sum, segment) => sum + segment.durationMs, 0);
       showTutorLessonChapter(lesson, lesson.ready.length - 1);
     } else {
+      tutorLessonSession = null;
       startTutorQueue(synth.segments, title);
     }
     if (initial) {
+      entry.audio[mode] = {
+        key: audioKey, minutes, gradeBand, source, sourceLabel: lesson?.label || title,
+        lesson, segments: lesson ? null : synth.segments, title
+      };
       bumpActivity("tutorLessons", 1);
       awardStars(3);
     }
@@ -3621,20 +3841,9 @@ function isBlockedSiteUrl(url) {
   return BLOCKED_HOST_PATTERNS.some(re => re.test(host)) || BLOCKED_HOST_WORDS.test(host);
 }
 
-// True when the tab we are about to capture is off-limits. Used by the direct
-// captureVisibleTab paths, which never query the tab URL on their own.
-function activeTabIsBlocked() {
-  return new Promise(resolve => {
-    if (!extensionApi?.tabs?.query) { resolve(false); return; }
-    extensionApi.tabs.query({ active: true, currentWindow: true }, tabs => {
-      resolve(isBlockedSiteUrl(tabs?.[0]?.url || ""));
-    });
-  });
-}
-
 function activeTabIssueMessage(reason) {
   if (reason === "blocked") return "KiddieGPT only helps with schoolwork, so it won't read this page. Open a learning page and try again.";
-  if (reason === "noselection") return "Highlight some text on the page first, then press Explain — or tap the card to explain the whole page.";
+  if (reason === "noselection") return "Highlight some text on the page, or choose Whole page.";
   // Two different PDFs, two different remedies. With a text layer the student
   // can just highlight; without one nothing on the page is reachable, so the
   // only honest answer is still download-and-upload.
@@ -3644,7 +3853,7 @@ function activeTabIssueMessage(reason) {
   return "KiddieGPT can't read this tab. Open a normal web page, or add a Local file.";
 }
 
-// opts.mode (Explain tool only): "selection" uses only the student's highlight,
+// opts.mode (Teach Me): "selection" uses only the student's highlight,
 // "page" uses only the page text (ignoring any stray highlight). Omitting mode
 // keeps the legacy behaviour (prefer selection, else page) for tutor/mission.
 function getActiveTabContext(opts = {}) {
@@ -3653,7 +3862,9 @@ function getActiveTabContext(opts = {}) {
     const sidePanelText = (document.body?.innerText || "").slice(0, 8000);
     if (!extensionApi?.tabs?.query || !extensionApi?.scripting?.executeScript) {
       // Dev/preview (no extension APIs): use the panel's own text as a stand-in.
-      resolve({ title: document.title || "Active tab", url: location.href, text: sidePanelText, usable: sidePanelText.trim().length >= 40, reason: sidePanelText.trim().length >= 40 ? "" : "empty" });
+      const text = opts.mode === "selection" ? "" : sidePanelText;
+      const usable = text.trim().length >= 40;
+      resolve({ title: opts.preview ? "Active page" : document.title || "Active tab", url: location.href, text, usable, reason: usable ? "" : opts.mode === "selection" ? "noselection" : "empty" });
       return;
     }
     extensionApi.tabs.query({ active: true, currentWindow: true }, tabs => {
@@ -3681,14 +3892,16 @@ function getActiveTabContext(opts = {}) {
       }
       extensionApi.scripting.executeScript({
         target: { tabId: tab.id },
-        func: () => {
+        args: [Boolean(opts.preview)],
+        func: (preview) => {
           const isPdf = document.contentType === "application/pdf"
             || !!document.querySelector('embed[type="application/pdf"], embed[type="application/x-google-chrome-pdf"]');
+          const selection = String(getSelection?.() || "").trim();
+          if (preview && !isPdf) return { title: document.title, url: location.href, selection: selection.slice(0, 240) };
           // Prefer the main article region so we skip nav menus, sidebars, and footers.
           const main = document.querySelector(
             "#mw-content-text .mw-parser-output, #mw-content-text, main, article, [role='main'], #bodyContent, #content, #main, .article-body, .post-content, .entry-content"
           ) || document.body;
-          const selection = String(getSelection?.() || "").trim();
           const text = (main.innerText || document.body?.innerText || "")
             .replace(/\[\d+\]/g, "")
             .replace(/\[edit\]/gi, "")
@@ -3703,7 +3916,7 @@ function getActiveTabContext(opts = {}) {
           // selection path only where it can actually succeed, instead of
           // showing a control that silently never works.
           const hasTextLayer = text.length > 200;
-          return { title: document.title, url: location.href, selection, text: text.slice(0, 40000), isPdf, hasTextLayer };
+          return { title: document.title, url: location.href, selection: preview ? selection.slice(0, 240) : selection, text: preview ? "" : text.slice(0, 40000), isPdf, hasTextLayer };
         }
       }, results => {
         if (extensionApi.runtime.lastError || !results?.[0]?.result) {
@@ -3723,7 +3936,7 @@ function getActiveTabContext(opts = {}) {
         // A selection is readable text the student chose. It is worth explaining
         // whether or not the page around it is a PDF -- the old rule threw it
         // away purely because of the container it came from.
-        const usable = best.trim().length >= minLen && (!result.isPdf || hasSelection);
+        const usable = best.trim().length >= minLen && (!result.isPdf || (opts.mode !== "page" && hasSelection));
         const pdfReason = result.hasTextLayer ? "pdfselect" : "pdf";
         resolve({
           title: result.title || tab.title || "Active tab",
@@ -3754,6 +3967,7 @@ function setToolUploadStatus(tool, message, tone = "") {
   if (status) {
     status.textContent = message;
     status.className = `pdf-status ${tone}`.trim();
+    status.hidden = !message;
     return;
   }
   setPdfStatus(message, tone);
@@ -3782,15 +3996,6 @@ function updateMissionChallengeLabel() {
   if (label) label.textContent = getMissionChallenge();
 }
 
-function setUploadCollapsed(collapsed) {
-  const panel = document.getElementById("pdfUploadPanel");
-  const button = document.getElementById("uploadCollapseButton");
-  if (!panel || !button) return;
-  panel.classList.toggle("collapsed", collapsed);
-  button.setAttribute("aria-expanded", String(!collapsed));
-  button.setAttribute("aria-label", collapsed ? "Show upload area" : "Hide upload area");
-}
-
 function updatePdfSourceMode() {
   const panel = document.getElementById("pdfUploadPanel");
   const fileBody = document.getElementById("pdfFileSourceBody");
@@ -3803,12 +4008,10 @@ function updatePdfSourceMode() {
   if (browserBody) browserBody.hidden = true;
   // The title is "Study Mission" in the markup and stays that way.
   setSourceBlurb("pdfBuilderCopy", "pdf", isFileMode ? "file" : "browser");
-  if (!isFileMode) setUploadCollapsed(false);
 }
 
 function choosePdfFile() {
   if (!requireSource("file")) return;
-  setUploadCollapsed(false);
   document.getElementById("pdfFileInput")?.click();
 }
 
@@ -3821,29 +4024,29 @@ function handlePdfFileChange(event) {
 // handleStudyFile runs, but returning the file instead of assigning it to
 // Mission's slot. Every caller passes its own tool, so the limits enforced are
 // that tool's own -- which is the whole point of per-tool upload budgets.
-async function acceptToolFile(file, tool) {
+async function acceptToolFile(file, tool, { statusTool = tool, signal } = {}) {
   const ownerSignal = learningController.signal;
   if (!requireSource("file")) return null;
   if (!file) return null;
-  if (isHeicFile(file)) { setToolUploadStatus(tool, HEIC_ADVICE, "warn"); return null; }
+  if (isHeicFile(file)) { setToolUploadStatus(statusTool, HEIC_ADVICE, "warn"); return null; }
   const acceptedType = acceptedStudyTypes.includes(file.type) || /\.(pdf|txt|jpe?g|png)$/i.test(file.name);
-  if (!acceptedType) { setToolUploadStatus(tool, "Use a PDF, TXT, JPG, or PNG file.", "warn"); return null; }
+  if (!acceptedType) { setToolUploadStatus(statusTool, "Use a PDF, TXT, JPG, or PNG file.", "warn"); return null; }
   const byteCap = toolLimit(tool, "fileBytes");
   if (file.size > byteCap) {
-    setToolUploadStatus(tool, `File is too large. Please use a file under ${formatBytes(byteCap)}.`, "warn");
+    setToolUploadStatus(statusTool, `File is too large. Please use a file under ${formatBytes(byteCap)}.`, "warn");
     return null;
   }
   if (file.type === "application/pdf" || /\.pdf$/i.test(file.name)) {
     const { pages, scanned, reliable } = await inspectPdf(file);
-    if (ownerSignal.aborted) return null;
+    if (ownerSignal.aborted || signal?.aborted) return null;
     const pageCap = toolLimit(tool, "pdfPages");
     const cap = scanned ? Math.min(maxScannedPdfPages, pageCap) : pageCap;
     if (reliable && pages > cap) {
-      setToolUploadStatus(tool, `That PDF has ${pages} pages. Please use up to ${cap} ${cap === 1 ? "page" : "pages"} at a time.`, "warn");
+      setToolUploadStatus(statusTool, `That PDF has ${pages} pages. Please use up to ${cap} ${cap === 1 ? "page" : "pages"} at a time.`, "warn");
       return null;
     }
   }
-  setToolUploadStatus(tool, "", "");
+  setToolUploadStatus(statusTool, "", "");
   return file;
 }
 
@@ -3896,12 +4099,6 @@ async function handleStudyFile(file, tool = "pdf") {
     }
   }
   selectedPdfFile = file;
-  if (tutorSourceMode() === "file" && (tutorController || tutorQueue)) {
-    cancelTutorRequest();
-    resetTutorPlayer();
-    showTutorPlayer(false);
-    setTutorStatus("");
-  }
   // New file: drop the shared cached text and the old built pack so nothing stale is reused.
   currentSourceText = "";
   currentSourceLabel = "";
@@ -3918,7 +4115,9 @@ async function handleStudyFile(file, tool = "pdf") {
     hideMissionFollowup();
     setPdfStatus(`${fileKindLabel(file)} selected. Press Generate Study Aids when ready.`, "blue");
   }
-  updateTutorSourceSummary();
+  updateMissionInputFocus();
+  updateMissionReadUi();
+  updateTeachMissionOption();
 }
 
 function formatBytes(bytes) {
@@ -3980,17 +4179,8 @@ function initUploadDropZone(tool = "pdf") {
   zone.addEventListener("drop", async event => {
     const file = event.dataTransfer?.files?.[0];
     if (!file) return;
-    // Mission and Tutor share one source, so a drop on either fills both.
-    // Math and Explain keep their own file and their own limits.
     if (tool === "math") { await handleMathFile(file); return; }
-    if (tool === "explain") {
-      const ownerSignal = learningController.signal;
-      const accepted = await acceptToolFile(file, "explain");
-      if (ownerSignal.aborted) return;
-      selectedExplainFile = accepted || null;
-      renderExplainFilePill();
-      return;
-    }
+    if (tool === "explain") { await handleTeachFile(file); return; }
     handleStudyFile(file, tool);
   });
 }
@@ -4165,8 +4355,9 @@ async function buildPdfStudyPack() {
       ? await buildPdfWithOpenAI(selectedPdfFile, settings, challenge, gradeBand)
       : await buildStudyPackFromActiveTab(settings, challenge, gradeBand, activeContext));
     if (ownerSignal.aborted) return;
-    if (packKey) lastStudyPack = { key: packKey, pack };
-    currentStudyPack = pack;
+    if (packKey) lastStudyPack = {
+      key: packKey, pack, challenge, source: useFileSource ? selectedPdfFile?.name : activeContext?.title
+    };
     missionQuizSets = [pack.quiz];
     missionCardSets = [pack.flashcards];
     missionQuizState.answers = {};
@@ -4177,12 +4368,14 @@ async function buildPdfStudyPack() {
     missionCardsState.helpOpen = false;
     missionCardsState.helpText = "";
     missionCardsState.setNumber = 1;
-    resetMissionReading();
     renderPdfStudyPack(pack);
+    resetMissionReading();
     renderMissionCards();
     renderMissionQuiz();
-    setUploadCollapsed(true);
-    logLesson(pack.mainIdea ? pack.mainIdea.slice(0, 60) : (useFileSource ? selectedPdfFile?.name : "Active tab"));
+    if (!cached) {
+      missionReviewedCards.clear();
+      logLesson("Study mission");
+    }
     setPdfStatus("Study mission ready. Read it first, then practice.", "blue");
   } catch (error) {
     if (ownerSignal.aborted) return;
@@ -4199,23 +4392,20 @@ function initPdfTool() {
   document.getElementById("pdfBuildButton")?.addEventListener("click", buildPdfStudyPack);
   document.getElementById("missionChallengeSlider")?.addEventListener("input", updateMissionChallengeLabel);
   document.getElementById("missionReadToggleButton")?.addEventListener("click", () => {
-    if (missionReadTimerId || missionReadSeconds > 0) markMissionReadDone();
+    if (missionReadStarted) markMissionReadDone();
     else setMissionReadTimer(true);
   });
   document.getElementById("missionReadPauseButton")?.addEventListener("click", () => {
     setMissionReadTimer(!missionReadTimerId);
   });
-  document.getElementById("uploadCollapseButton")?.addEventListener("click", () => {
-    const panel = document.getElementById("pdfUploadPanel");
-    setUploadCollapsed(!panel?.classList.contains("collapsed"));
-  });
   document.getElementById("pdfFileInput")?.addEventListener("change", handlePdfFileChange);
   // Every zone now says "drag & drop it here", so every zone has to accept one.
   // Math's had said it for a while without a listener behind it.
-  ["pdf", "read", "math", "explain"].forEach(initUploadDropZone);
+  ["pdf", "math", "explain"].forEach(initUploadDropZone);
   document.getElementById("pdfClearButton")?.addEventListener("click", () => clearStudyFile("pdf"));
   updateMissionChallengeLabel();
   updatePdfSourceMode();
+  updateMissionInputFocus();
   updateMissionReadUi();
 }
 
@@ -4238,7 +4428,7 @@ function initCardsTool() {
       return;
     }
     if (target.id === "missionCardPrev") missionCardsState.index -= 1;
-    if (target.id === "missionCardNext") { missionCardsState.index += 1; reportUsage({ tool: "flashcard" }); }
+    if (target.id === "missionCardNext") missionCardsState.index += 1;
     if (target.id === "missionCardPrev" || target.id === "missionCardNext") {
       missionCardsState.flipped = false;
       missionCardsState.helpOpen = false;
@@ -4246,7 +4436,22 @@ function initCardsTool() {
     }
     if (target.dataset.cardFlip === "true") {
       missionCardsState.flipped = !missionCardsState.flipped;
-      if (missionCardsState.flipped) logCardsReviewed(1);
+      const card = target.closest(".mission-flip-card");
+      const front = card.querySelector(".mission-card-front");
+      const back = card.querySelector(".mission-card-back");
+      card.classList.toggle("flipped", missionCardsState.flipped);
+      front.inert = missionCardsState.flipped;
+      back.inert = !missionCardsState.flipped;
+      if (event.detail === 0) {
+        (missionCardsState.flipped ? back : front).querySelector("button").focus({ preventScroll: true });
+      }
+      const cardKey = `${missionCardsState.setNumber}:${missionCardsState.index}`;
+      if (missionCardsState.flipped && !missionReviewedCards.has(cardKey)) {
+        missionReviewedCards.add(cardKey);
+        logCardsReviewed(1);
+        reportUsage({ tool: "flashcard" });
+      }
+      return;
     }
     if (target.dataset.cardMode) {
       missionCardsState.promptMode = target.dataset.cardMode;
@@ -4286,7 +4491,7 @@ function initCardsTool() {
         missed.push({ q: item.question, answer: item.answer, chosen: missionQuizState.answers[index] || "(blank)" });
       }
     });
-    logQuizAttempt(currentStudyPack?.mainIdea ? currentStudyPack.mainIdea.slice(0, 50) : "Quiz", score, questions.length, missed);
+    logQuizAttempt("Study Mission quiz", score, questions.length, missed);
     renderMissionQuiz();
   });
   document.getElementById("missionQuizFeedback")?.addEventListener("click", event => {
@@ -4472,8 +4677,24 @@ function renderMathFullSolutionPanel(current) {
     </div>`;
 }
 
+function updateMathInputFocus(show = true) {
+  const control = inputFocusControls.get("math");
+  const { problems, index } = mathSolveState;
+  // Keep a ready worksheet in focus while an individual problem is retried.
+  const sameWorksheet = lastMathSolve && control?.available && control.worksheet === lastMathSolve;
+  const available = show && (problems.some(problem => problem.status === "ready") || Boolean(problems.length && sameWorksheet));
+  if (control) control.worksheet = available ? lastMathSolve : null;
+  const sources = { text: "Pasted problem", screenshot: "Screenshot", localFile: "Local file", phoneScan: "Phone scan" };
+  updateInputFocus("math", {
+    available, heading: "Crack the Math", mode: mathMode === "solution" ? "Solution" : "Help Me",
+    source: lastMathSolve?.sourceLabel || sources[lastMathSolve?.sourceKind] || "Math problem",
+    detail: problems.length > 1 ? `${index + 1} of ${problems.length}` : ""
+  });
+}
+
 function renderMathSolution() {
   const problems = mathSolveState.problems;
+  updateMathInputFocus();
   if (!problems.length) {
     showMathIntro();
     return;
@@ -5153,7 +5374,9 @@ function clearStudyFile(tool = "pdf") {
   setToolUploadStatus(tool, "");
   if (tool === "pdf") setPdfStatus("");
   updateStudyClearButton(tool);
-  updateTutorSourceSummary();
+  updateMissionInputFocus();
+  updateMissionReadUi();
+  updateTeachMissionOption();
 }
 
 function updateMathClearButton() {
@@ -5605,6 +5828,7 @@ const MATH_TIPS_SUBSCRIBE = [
 ];
 
 function showMathNotice(title, message, tips = MATH_TIPS_UNREADABLE, options = {}) {
+  updateMathInputFocus(false);
   const notice = document.getElementById("mathNotice");
   const top = document.querySelector("#mathPanel .math-solution-top");
   const layout = document.querySelector("#mathPanel .math-solution-layout");
@@ -5879,6 +6103,16 @@ async function ensureMathProblemSolved(index) {
   });
 }
 
+function hasMathResult(problem) {
+  return Boolean(problem?.solutionToken || problem?.hintsOnly ||
+    (problem?.lines?.some(line => line.math) && problem?.answer && problem.answer !== "See final line"));
+}
+
+function logMathResult() {
+  bumpActivity("mathSolved");
+  awardStars(1);
+}
+
 async function solveMathProblemInPlace({ settings, gradeBand, index, token, signal }) {
   if (token !== mathSolveToken || signal?.aborted) return;
   const placeholder = mathSolveState.problems[index];
@@ -5905,8 +6139,7 @@ async function solveMathProblemInPlace({ settings, gradeBand, index, token, sign
     try {
       rawResult = await solveMathOnce({ settings, parts: visualParts, sourceText, gradeBand, disputeNote: mathSingleSolveNote(placeholder.equation), signal });
       resolved = normalizeMathProblems(rawResult);
-      const usable = resolved[0]?.solutionToken || resolved[0]?.hintsOnly || (resolved[0]?.lines?.some(line => line.math) && resolved[0]?.answer && resolved[0].answer !== "See final line");
-      if (!usable) throw new Error("The first solve response did not include a complete answer.");
+      if (!hasMathResult(resolved[0])) throw new Error("The first solve response did not include a complete answer.");
     } catch (firstError) {
       if (signal?.aborted || firstError?.name === "AbortError" || token !== mathSolveToken
         || ["content_blocked", "safety_unavailable", "auth_required", "answer_locked", "cap_reached"].includes(firstError?.code)) throw firstError;
@@ -5929,13 +6162,18 @@ async function solveMathProblemInPlace({ settings, gradeBand, index, token, sign
       resolved = normalizeMathProblems(rawResult);
     }
     if (token !== mathSolveToken) return;
-    if (resolved[0]) {
+    if (signal?.aborted) {
+      placeholder.status = "idle";
+      return;
+    }
+    if (hasMathResult(resolved[0])) {
       resolved[0].status = "ready";
       resolved[0].error = "";
       if (!resolved[0].choices?.length && transcribed?.choices?.length) resolved[0].choices = normalizeMathChoices(transcribed.choices);
       applyMathChoiceGuard(resolved[0]);
       if (!resolved[0].figure && transcribed?.figure) resolved[0].figure = normalizeFigure(transcribed.figure);
       mathSolveState.problems[index] = resolved[0];
+      logMathResult();
     } else {
       placeholder.status = "error";
       placeholder.error = "KiddieGPT could not find a complete solution in the response. Try Give Me Nudge again.";
@@ -6021,8 +6259,6 @@ async function solveMathWithAI() {
     setStage("Solving...", "Working through your problem…");
     await solveMathProblemInPlace({ settings, gradeBand, index: 0, token });
     if (token !== mathSolveToken) return;
-    bumpActivity("mathSolved", 1);
-    awardStars(1);
     stopMathThinking();
     resetButton();
     return;
@@ -6034,6 +6270,7 @@ async function solveMathWithAI() {
     return;
   }
 
+  const sourceLabel = selectedMathFile?.name || "Screenshot";
   const parts = [];
   if (selectedMathFile) {
     const fileData = await readStudySourceDataUrl(selectedMathFile);
@@ -6064,7 +6301,7 @@ async function solveMathWithAI() {
       // noMath used to mean two different things at once. A blank photo and a
       // legible university proof produced the same screen, so a student was
       // told to re-take a picture that was never the problem.
-      reportIssue("math_feedback", `Reader returned noMath (unreadable=${!!read.unreadable}) after ${read.unreadable ? 1 : 2} attempt(s). Reason: ${String(read.reason || "").slice(0, 200)}`);
+      reportIssue("math_feedback", `Reader returned noMath (unreadable=${!!read.unreadable}) after ${read.unreadable ? 1 : 2} attempt(s).`);
       if (read.unreadable) {
         showMathNotice("Couldn't read that", read.reason || "KiddieGPT couldn't make out the problem in that image.",
           MATH_TIPS_UNREADABLE, { retry: true });
@@ -6108,7 +6345,7 @@ async function solveMathWithAI() {
     return;
   }
 
-  lastMathSolve = { transcript, gradeBand, sourceKind: currentSourceKind(), visionParts: parts };
+  lastMathSolve = { transcript, gradeBand, sourceKind: currentSourceKind(), sourceLabel, visionParts: parts };
   clearMathSession();   // a new worksheet supersedes whatever was stored
   const total = transcript.length;
   const problems = transcript.map((item, index) => mathPlaceholderFromTranscript(item, index, total));
@@ -6123,8 +6360,6 @@ async function solveMathWithAI() {
   // problems are prepared quietly in the background while the student reads.
   await solveMathProblemInPlace({ settings, gradeBand, index: 0, token });
   if (token !== mathSolveToken) return;
-  bumpActivity("mathSolved", total);
-  awardStars(total);
   stopMathThinking();
   resetButton();
   mathBackgroundPaused = false;
@@ -6226,7 +6461,7 @@ async function correctMathProblem() {
     if (token !== mathSolveToken) return;
     const resolved = normalizeMathProblems(rawResult);
     const corrected = resolved[0];
-    if (!corrected) {
+    if (!hasMathResult(corrected)) {
       setMathCorrectStatus("Could not re-solve that. Try describing the problem again.", "warn");
       return;
     }
@@ -6247,7 +6482,9 @@ async function correctMathProblem() {
     corrected.checked = checked;
     // A new worksheet was started while this was in flight — drop the result.
     if (token !== mathSolveToken) return;
+    const alreadyReady = mathSolveState.problems[index]?.status === "ready";
     mathSolveState.problems[index] = corrected;
+    if (!alreadyReady) logMathResult();
     saveMathSession();
     if (lastMathSolve.transcript?.[index]) {
       lastMathSolve.transcript[index] = { ...lastMathSolve.transcript[index], statement: corrected.equation, figure: corrected.figure };
@@ -6393,6 +6630,7 @@ async function solveCapturedProblems(problems) {
   mathPinPromptOpen = false;
   startMathThinking("Reading your problem, every number and label…", { gradeBand });
   lastMathSolve = { transcript, gradeBand, sourceKind: "phoneScan", visionParts: [] };
+  mathCorrectionAttempts.clear();
   const total = transcript.length;
   const list = transcript.map((item, index) => mathPlaceholderFromTranscript(item, index, total));
   mathSolveState.index = 0;
@@ -6401,13 +6639,9 @@ async function solveCapturedProblems(problems) {
   refreshMathThinkingTips({ gradeBand, hint: mathTopicHint(list) });
   await solveMathProblemInPlace({ settings, gradeBand, index: 0, token });
   if (token !== mathSolveToken) return;
-  bumpActivity("mathSolved", total);
-  awardStars(total);
   stopMathThinking();
-  for (let index = 1; index < list.length; index += 1) {
-    if (token !== mathSolveToken) return;
-    await solveMathProblemInPlace({ settings, gradeBand, index, token });
-  }
+  mathBackgroundPaused = false;
+  if (total > 1) solveRemainingMathProblems({ settings, gradeBand, token, total });
 }
 
 function updateMathSourceMode() {
@@ -6430,11 +6664,22 @@ function renderExplainFilePill() {
   const clear = document.getElementById("explainClearButton");
   const zone = document.getElementById("explainUploadZone");
   if (copy) copy.textContent = selectedExplainFile ? selectedExplainFile.name : "Choose a file or drag & drop it here";
+  const tool = teachTab === "listen" ? "tutor" : "explain";
   if (hint) hint.textContent = selectedExplainFile
-    ? `${formatBytes(selectedExplainFile.size)} · ready to explain`
-    : `PDF up to ${toolLimit("explain", "pdfPages")} pages, TXT, JPG, or PNG \u00b7 up to ${formatBytes(toolLimit("explain", "fileBytes"))}`;
+    ? formatBytes(selectedExplainFile.size)
+    : `PDF up to ${toolLimit(tool, "pdfPages")} pages, TXT, JPG, or PNG \u00b7 up to ${formatBytes(toolLimit(tool, "fileBytes"))}`;
   if (clear) clear.hidden = !selectedExplainFile;
   if (zone) zone.classList.toggle("has-file", !!selectedExplainFile);
+}
+
+async function handleTeachFile(file) {
+  if (!file || !requireSource("file")) return;
+  const signal = teachSourceController.signal;
+  const accepted = await acceptToolFile(file, teachTab === "listen" ? "tutor" : "explain", { statusTool: "explain", signal });
+  if (signal.aborted || !accepted) return;
+  clearTeachResults("file");
+  selectedExplainFile = accepted;
+  renderExplainFilePill();
 }
 
 function updateExplainSourceMode() {
@@ -6445,52 +6690,54 @@ function updateExplainSourceMode() {
   });
 }
 
-// Active-page card doubles as a whole-page ⇄ selection toggle. When selecting,
-// the student highlights text on the tab and Explain reads only that highlight.
 let explainPageSelect = false;
-
-// What the active tab turned out to be, refreshed when the Explain tool opens.
-// Defaults are the "ordinary web page" case, so a probe that never runs or
-// fails leaves the card exactly as it behaved before.
-let explainTab = { isPdf: false, hasTextLayer: false };
+let explainTab = null;
+let explainTabProbe = 0;
 
 function renderExplainPageBox() {
   const box = document.getElementById("explainPageBox");
   if (!box) return;
-  // On a PDF there is no page text to read, so whole-page is not on offer and
-  // the card does not pretend otherwise. Selecting still works when the viewer
-  // exposes a text layer, which is the common case for web-based viewers.
-  const pdfSelectOnly = explainTab.isPdf && explainTab.hasTextLayer;
-  if (pdfSelectOnly) explainPageSelect = true;
-  box.classList.toggle("selecting", explainPageSelect);
-  box.innerHTML = pdfSelectOnly
-    ? `<span class="math-capture-icon">✎</span>
-       <div>
-         <b class="explain-page-title">Highlight text to explain</b>
-         <small class="explain-page-sub">Select it in the PDF, then press Explain.</small>
-         <div class="explain-page-action"><span class="explain-page-hint">Whole-page reading isn't available on PDFs.</span></div>
-       </div>`
-    : explainPageSelect
-    ? `<span class="math-capture-icon">✎</span>
-       <div>
-         <b class="explain-page-title">Highlight text to explain</b>
-         <small class="explain-page-sub">Select it on the page, then press Explain.</small>
-         <div class="explain-page-action"><button type="button" class="explain-select-btn ghost" data-explain-select="off">Use whole page</button></div>
-       </div>`
-    : `<span class="math-capture-icon">▤</span>
-       <div>
-         <b class="explain-page-title">Explain this whole page</b>
-         <small class="explain-page-sub">Reads the main text on this page.</small>
-         <div class="explain-page-action"><span class="explain-page-hint">Just need a section?</span><button type="button" class="explain-select-btn" data-explain-select="on">Select text</button></div>
-       </div>`;
+  const title = document.getElementById("explainPageTitle");
+  const detail = document.getElementById("explainPageDetail");
+  const locked = !sourceAllowed("page");
+  const unavailable = ["blocked", "restricted"].includes(explainTab?.reason);
+  const pdf = explainTab?.isPdf;
+  title.textContent = locked ? "Active page" : unavailable ? "Page unavailable" : explainTab?.title || "Active page";
+  let hostname = "";
+  if (explainTab?.url && !locked && !unavailable) {
+    try { hostname = new URL(explainTab.url).hostname; } catch {}
+  }
+  detail.textContent = locked ? SOURCE_LOCK_MESSAGE
+    : unavailable ? activeTabIssueMessage(explainTab.reason)
+    : pdf && !explainTab.hasTextLayer ? activeTabIssueMessage("pdf")
+    : explainPageSelect ? trimToWords(explainTab?.selection, 16) || "Highlight the part you want to use."
+    : hostname;
+  detail.hidden = !detail.textContent;
+  box.querySelectorAll('input[name="teachPageScope"]').forEach(radio => {
+    const selectsText = radio.value === "selection";
+    radio.checked = selectsText === explainPageSelect;
+    radio.disabled = locked || unavailable || Boolean(pdf && (!selectsText || !explainTab.hasTextLayer));
+  });
+  if (document.getElementById("teachInputDetails")?.hidden) updateTeachInputDisclosure();
 }
 
-
 async function refreshExplainTabKind() {
-  try {
-    const info = await readActiveTab({ mode: "page" });
-    explainTab = { isPdf: !!info.isPdf, hasTextLayer: !!info.hasTextLayer };
-  } catch { explainTab = { isPdf: false, hasTextLayer: false }; }
+  const probe = ++explainTabProbe;
+  const signal = teachSourceController.signal;
+  if (!sourceAllowed("page")) { explainTab = null; renderExplainPageBox(); return; }
+  let info;
+  try { info = await getActiveTabContext({ mode: "selection", preview: true }); }
+  catch { info = { reason: "restricted" }; }
+  if (signal.aborted || probe !== explainTabProbe || !sourceAllowed("page")) return;
+  const hasChangedPage = explainTab && explainTab.url !== info.url;
+  const selectionRequired = Boolean(info.isPdf && info.hasTextLayer);
+  if (hasChangedPage) explainPageSelect = selectionRequired;
+  if (selectionRequired) explainPageSelect = true;
+  explainTab = {
+    title: info.title, url: info.url, reason: info.reason, isPdf: info.isPdf, hasTextLayer: info.hasTextLayer,
+    selection: info.usable ? info.text : ""
+  };
+  syncTeachResultView();
   renderExplainPageBox();
 }
 
@@ -6598,10 +6845,18 @@ function initMathTool() {
 }
 
 function initExplainTool() {
-  document.querySelector(".explain-input-box[data-action='capture-screenshot']")?.addEventListener("keydown", event => {
-    if (event.key !== "Enter" && event.key !== " ") return;
+  const tabs = document.getElementById("teachTabs");
+  tabs?.addEventListener("click", event => {
+    const tab = event.target.closest("[data-teach-tab]");
+    if (tab) setTeachTab(tab.dataset.teachTab);
+  });
+  tabs?.addEventListener("keydown", event => {
+    const tab = event.target.closest("[data-teach-tab]");
+    if (!tab || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
     event.preventDefault();
-    captureExplainRegion();
+    const next = event.key === "Home" ? "read" : event.key === "End" || tab.dataset.teachTab === "read" ? "listen" : "read";
+    setTeachTab(next);
+    tabs.querySelector(`[data-teach-tab="${next}"]`)?.focus();
   });
   document.getElementById("explainFollowToggle")?.addEventListener("click", () => {
     const panel = document.getElementById("explainFollowupPanel");
@@ -6618,54 +6873,32 @@ function initExplainTool() {
       input.focus();
     }
   });
-  document.getElementById("readBrowseButton")?.addEventListener("click", () => {
-    document.getElementById("readFileInput")?.click();
-  });
-  document.getElementById("readFileInput")?.addEventListener("change", (event) => {
-    // Tutor writes to the SAME slot as Mission on purpose: the two share one
-    // source so a file is never read twice. Picking here fills Mission too.
-    handleStudyFile(event.target.files?.[0], "read");
-  });
-  document.getElementById("readClearButton")?.addEventListener("click", () => {
-    selectedPdfFile = null;
-    cancelTutorRequest();
-    resetTutorPlayer();
-    showTutorPlayer(false);
-    setTutorStatus("");
-    const input = document.getElementById("readFileInput");
-    if (input) input.value = "";
-    setToolUploadStatus("read", "", "");
-    updateTutorSourceSummary();
-    renderTutorFilePill();
-  });
   document.getElementById("explainBrowseButton")?.addEventListener("click", () => {
-    document.getElementById("explainFileInput")?.click();
+    if (requireSource("file")) document.getElementById("explainFileInput")?.click();
   });
-  document.getElementById("explainFileInput")?.addEventListener("change", async (event) => {
-    const ownerSignal = learningController.signal;
+  document.getElementById("explainFileInput")?.addEventListener("change", event => {
     const file = event.target.files?.[0];
-    if (!file) return;
-    // Same shared validator as Mission and Math, told which tool it is acting
-    // for, so Explain's own fileBytes and pdfPages are what get enforced.
-    const accepted = await acceptToolFile(file, "explain");
-    if (ownerSignal.aborted) return;
-    selectedExplainFile = accepted || null;
-    renderExplainFilePill();
+    event.target.value = "";
+    void handleTeachFile(file);
   });
   document.getElementById("explainClearButton")?.addEventListener("click", () => {
+    clearTeachResults("file");
     selectedExplainFile = null;
-    const input = document.getElementById("explainFileInput");
-    if (input) input.value = "";
     setToolUploadStatus("explain", "", "");
     renderExplainFilePill();
   });
   const pageBox = document.getElementById("explainPageBox");
   if (pageBox) {
-    pageBox.addEventListener("click", event => {
-      const btn = event.target.closest("[data-explain-select]");
-      if (!btn) return;
-      explainPageSelect = btn.dataset.explainSelect === "on";
+    pageBox.addEventListener("change", event => {
+      const radio = event.target.closest('input[name="teachPageScope"]:checked');
+      if (!radio || radio.disabled) return;
+      if (!requireSource("page")) { renderExplainPageBox(); return; }
+      const selected = radio.value === "selection";
+      if (explainPageSelect === selected) return;
+      explainPageSelect = selected;
+      syncTeachResultView();
       renderExplainPageBox();
+      if (selected) refreshExplainTabKind();
     });
     renderExplainPageBox();
   }
@@ -6681,11 +6914,14 @@ function initExplainTool() {
 
 function initTutorMode() {
   document.getElementById("tutorGenerateButton")?.addEventListener("click", generateTutorVoice);
+  document.getElementById("tutorRefreshButton")?.addEventListener("click", () => {
+    // A different length needs a new plan, but it can still reuse matching
+    // narration. Only an explicit refresh of the current lesson bypasses it.
+    generateTutorVoiceV2(null, { regenerate: Boolean(tutorLessonSession?.ready.length) });
+  });
   document.getElementById("tutorDownloadButton")?.addEventListener("click", downloadTutorAudio);
   document.querySelectorAll("[data-tutor-mode]").forEach(card => {
     card.addEventListener("click", () => setTutorMode(card.dataset.tutorMode));
-  });
-  document.getElementById("tutorSourceSummary")?.addEventListener("click", event => {
   });
   const audio = document.getElementById("tutorAudioPlayer");
   document.getElementById("tutorPlayButton")?.addEventListener("click", () => {
@@ -6749,141 +6985,146 @@ function initTutorMode() {
     if (audio.paused) audio.play();
   });
   setTutorMode(tutorMode);
-  updateTutorSourceSummary();
+}
+
+async function requestTeachExplanation(settings, text, parts, signal) {
+  const result = await callOpenAIJson({
+    settings, operation: "explain-source", sourceKind: currentSourceKind("teach"), signal,
+    instructions: "Explain this source in simple, grade-appropriate language." + explanationStyleNote(settings) + UNTRUSTED_TEXT_GUARD,
+    text: `${text}\nReturn JSON with explanation string, remember string, vocabulary array of up to 3 short strings.`,
+    parts
+  });
+  const vocab = Array.isArray(result.vocabulary) && result.vocabulary.length ? ` Key words: ${result.vocabulary.join(", ")}.` : "";
+  return `${result.explanation || ""} ${result.remember || ""}${vocab}`.trim();
 }
 
 async function explainCurrentSource() {
+  const signal = teachSourceController.signal;
   const ownerSignal = learningController.signal;
   const button = document.getElementById("explainButton");
-  const observation = document.getElementById("screenshotObservation");
-  if (button) {
-    button.disabled = true;
-    button.textContent = "Explaining...";
-  }
+  if (!button || button.disabled || !requireSource(currentSourceKind("teach"))) return;
+  button.disabled = true;
+  button.textContent = "Explaining...";
   setScreenshotStatus("Explaining", "blue");
   try {
     const settings = await getOpenAISettings();
-    if (ownerSignal.aborted) return;
-    if (!settings) {
-      setScreenshotStatus("Sample");
-      if (observation) observation.textContent = "KiddieGPT will explain the main idea in student-friendly language, then point out the important labels, clues, or vocabulary.";
+    if (signal.aborted || ownerSignal.aborted || !settings) return;
+    const entry = teachResult(true);
+    const parts = [];
+    let text;
+    if (sourceState.explain === "screenshot") {
+      if (!selectedExplainCapture) { setScreenshotStatus(teachSourceIssueMessage("no_screenshot"), "warn"); return; }
+      parts.push({ type: "input_image", image_url: selectedExplainCapture });
+      text = "Explain the attached screenshot or diagram.";
+    } else {
+      const source = await getTeachSource(settings, signal);
+      if (signal.aborted || ownerSignal.aborted) return;
+      if (!source.text) { setScreenshotStatus(teachSourceIssueMessage(source.issue), "warn"); return; }
+      text = `Source: ${source.label}\nText: ${trimToWords(source.text, toolLimit("explain", "pageWords"))}`;
+    }
+    const diagram = sourceState.explain === "screenshot";
+    const inputKey = JSON.stringify([settings.gradeBand, settings.explanationStyle, text]);
+    if (entry.written?.key === inputKey) {
+      renderTeachWrittenResult(entry);
+      setScreenshotStatus("");
       return;
     }
-    const parts = [];
-    let sourceText = "";
-    if (sourceState.explain === "screenshot" && selectedExplainCapture) {
-      parts.push({ type: "input_image", image_url: selectedExplainCapture });
-      sourceText = "Explain the attached screenshot or visual.";
-    } else if (sourceState.explain === "file") {
-      if (!selectedExplainFile) {
-        setScreenshotStatus("Choose a file", "warn");
-        if (observation) observation.textContent = "Pick a PDF, TXT, JPG, or PNG to explain, then press Explain.";
-        return;
-      }
-      // Same extraction Mission and Tutor use, so a PDF is read once and the
-      // text is trimmed by this tool's own pageWords rather than Mission's.
-      const source = await getSharedFileText(selectedExplainFile, settings, { shared: false });
-      if (ownerSignal.aborted) return;
-      const text = trimToWords(source.text || "", toolLimit("explain", "pageWords"));
-      sourceText = `Explain this file in grade-safe language.\nFile: ${selectedExplainFile.name}${text ? `\nText: ${text}` : ""}`;
-    } else {
-      const mode = explainPageSelect ? "selection" : "page";
-      const context = await getActiveTabContext({ mode });
-      if (ownerSignal.aborted) return;
-      if (!context.usable) {
-        setScreenshotStatus(mode === "selection" ? "Highlight text" : "Can't read tab", "warn");
-        if (observation) observation.textContent = activeTabIssueMessage(context.reason);
-        return;
-      }
-      sourceText = mode === "selection"
-        ? `Explain the text this student highlighted on a web page.\nTitle: ${context.title}\nURL: ${context.url}\nText: ${context.text}`
-        : `Explain this whole web page in grade-safe language.\nTitle: ${context.title}\nURL: ${context.url}\nText: ${context.text}`;
-    }
-    const result = await callOpenAIJson({
-      settings,
-      operation: "explain-source",
-      instructions: "You are KiddieGPT, a grade-safe explainer for students up to 8th grade. Be short, clear, and encouraging." + explanationStyleNote(settings) + " Return only valid JSON." + UNTRUSTED_TEXT_GUARD,
-      text: `${sourceText}\nReturn JSON with explanation string, remember string, vocabulary array of up to 3 short strings.`,
-      parts
-    });
-    if (observation) {
-      if (ownerSignal.aborted) return;
-      const vocab = Array.isArray(result.vocabulary) && result.vocabulary.length ? ` Key words: ${result.vocabulary.join(", ")}.` : "";
-      observation.textContent = `${result.explanation || "Here is the main idea in simpler words."} ${result.remember || ""}${vocab}`.trim();
-    }
+    const explanation = (diagram && entry.visualExplanation) || await requestTeachExplanation(settings, text, parts, signal);
+    if (signal.aborted || ownerSignal.aborted) return;
+    if (!explanation) { setScreenshotStatus("Couldn't explain this source. Try again.", "warn"); return; }
+    if (diagram) entry.visualExplanation = explanation;
+    entry.written = { key: inputKey, explanation };
+    entry.followup = null;
+    renderTeachWrittenResult(entry);
     setScreenshotStatus("");
     bumpActivity("explains", 1);
     awardStars(2);
   } catch (error) {
-    if (ownerSignal.aborted) return;
-    console.warn("Explain AI failed", error);
-    setScreenshotStatus("Sample", "warn");
-    if (observation) observation.textContent = "Could not reach AI, so KiddieGPT is showing the sample explanation flow.";
+    if (signal.aborted || ownerSignal.aborted) return;
+    setScreenshotStatus(friendlyError(error), "warn");
   } finally {
-    if (ownerSignal.aborted) return;
-    if (button) {
+    if (!signal.aborted && !ownerSignal.aborted) {
       button.disabled = false;
       button.textContent = "Explain";
     }
-    // First run replaces the intro pipeline with the real answer sheet.
-    const explainIntro = document.getElementById("explainIntro");
-    if (explainIntro) explainIntro.hidden = true;
-    document.querySelector(".explain-answer-sheet")?.removeAttribute("hidden");
   }
 }
 
 // Follow-ups were the one AI surface with no bound at all: free text, no cap on
 // how many, and the closest thing in the product to a general chat box. Counted
 // per source so moving to a new page or pack starts fresh.
-const followupCounts = { explain: 0, mission: 0 };
+const followupCounts = { mission: 0 };
 // A cap of 0 turns follow-ups off for the account rather than making them
 // unlimited — same convention as the account token ceiling.
 function followupBudgetSpent(kind) {
   const cap = toolLimit("explain", "followupsPerSession");
-  return followupCounts[kind] >= cap;
+  const count = kind === "explain" ? teachResult()?.followupCount || 0 : followupCounts[kind];
+  return count >= cap;
 }
 function resetFollowupCount(kind) {
   followupCounts[kind] = 0;
 }
 
+function renderTeachFollowup(answer, { question, text, tryNext }) {
+  answer.innerHTML = `<span class="followup-question">You asked: ${escapeHtml(question)}</span><p>${escapeHtml(text)}</p><small>${escapeHtml(tryNext)}</small>`;
+}
+
 async function answerExplainFollowup() {
+  const signal = teachSourceController.signal;
   const ownerSignal = learningController.signal;
+  const sourceKind = currentSourceKind("teach");
+  if (!requireSource(sourceKind)) return;
   const input = document.getElementById("explainFollowupInput");
   const answer = document.getElementById("explainFollowupAnswer");
-  if (!input || !answer) return;
+  const entry = teachResult();
+  if (!input || !answer || !entry?.written || entry.followupPending) return;
+  const written = entry.written;
+  const question = (input.value.trim() || "Explain this another way").slice(0, toolLimit("explain", "followupChars"));
+  if (entry.followup?.question === question) {
+    answer.hidden = false;
+    renderTeachFollowup(answer, entry.followup);
+    return;
+  }
   if (followupBudgetSpent("explain")) {
     answer.hidden = false;
     answer.innerHTML = `<span>That's all the follow-ups for this page. Try a new page, or ask a grown-up.</span>`;
     return;
   }
-  const question = (input.value.trim() || "Explain this another way").slice(0, toolLimit("explain", "followupChars"));
+  entry.followupPending = true;
   answer.hidden = false;
   answer.innerHTML = `<span>Thinking...</span>`;
   try {
     const settings = await getOpenAISettings();
-    if (ownerSignal.aborted) return;
+    if (signal.aborted || ownerSignal.aborted) return;
     if (!settings) throw new Error("No OpenAI settings");
     const parts = [];
     // Answer from the explanation we already generated — no page re-fetch.
-    const explanation = document.getElementById("screenshotObservation")?.textContent || "";
+    const explanation = written.explanation;
     if (sourceState.explain === "screenshot" && selectedExplainCapture) {
       parts.push({ type: "input_image", image_url: selectedExplainCapture });
     }
     const result = await callOpenAIJson({
       settings,
       operation: "explain-followup",
+      sourceKind,
+      signal,
       instructions: "You are KiddieGPT, a grade-safe tutor for K-8 students. Answer follow-up questions using only the explanation already given (and the screenshot if attached). If the answer isn't in it, say so and suggest re-running Explain. Keep it brief. Return only valid JSON." + UNTRUSTED_TEXT_GUARD,
       text: `Explanation already given to the student:\n${explanation}\n\nFollow-up question: ${question}\nReturn JSON with answer string and tryNext string.`,
       parts
     });
     // Counted only on a call that actually happened, so a failed request doesn't
     // silently eat the student's allowance.
-    if (ownerSignal.aborted) return;
-    followupCounts.explain += 1;
-    answer.innerHTML = `<span class="followup-question">You asked: ${escapeHtml(question)}</span><p>${escapeHtml(result.answer || "Here is a simpler way to think about it.")}</p><small>${escapeHtml(result.tryNext || "Try saying the idea back in your own words.")}</small>`;
-  } catch {
-    if (ownerSignal.aborted) return;
-    answer.innerHTML = `<b>You asked:</b> ${escapeHtml(question)}<br><span>KiddieGPT would answer using the same page or screenshot, then keep it short and grade-safe.</span>`;
+    if (signal.aborted || ownerSignal.aborted) return;
+    entry.followupCount = (entry.followupCount || 0) + 1;
+    if (entry.written !== written) return;
+    entry.followup = { question, text: result.answer || "Here is a simpler way to think about it.",
+      tryNext: result.tryNext || "Try saying the idea back in your own words." };
+    renderTeachFollowup(answer, entry.followup);
+  } catch (error) {
+    if (signal.aborted || ownerSignal.aborted || entry.written !== written) return;
+    answer.textContent = friendlyError(error);
+  } finally {
+    entry.followupPending = false;
   }
 }
 
@@ -7035,7 +7276,19 @@ const writingDemoStrips = {
   grammar: `I saw <span class="wq-demo">a eagle</span> at the zoo &nbsp;→&nbsp; <mark>an eagle</mark>`
 };
 
+function updateWritingInputFocus(available) {
+  const action = writingState.action;
+  const modes = { assignment: "Assignment", draft: "Draft", grammar: "Grammar" };
+  const words = document.getElementById("writingInput")?.value.match(/\S+/g)?.length || 0;
+  updateInputFocus("writing", {
+    available, heading: "Writing Studio", mode: modes[action],
+    source: action === "assignment" ? "Assignment text" : "Your writing",
+    detail: words ? `${words} ${words === 1 ? "word" : "words"}` : ""
+  });
+}
+
 function renderWritingEmpty() {
+  updateWritingInputFocus(false);
   const config = writingActions[writingState.action] || writingActions.assignment;
   const title = document.getElementById("writingOutputTitle");
   const status = document.getElementById("writingOutputStatus");
@@ -7071,11 +7324,13 @@ function renderWritingEmpty() {
 }
 
 function renderWritingLoading() {
+  updateWritingInputFocus(false);
   const grid = document.getElementById("writingOutputGrid");
   if (grid) grid.innerHTML = `<div class="writing-empty"><div class="math-thinking-orb" aria-hidden="true"><span></span><span></span><span></span></div><p>KiddieGPT is reading your writing…</p></div>`;
 }
 
-function writingNotice(titleText, message) {
+function writingNotice(titleText, message, hasResult = false) {
+  updateWritingInputFocus(hasResult);
   const grid = document.getElementById("writingOutputGrid");
   if (grid) grid.innerHTML = `<div class="writing-empty"><b>${escapeHtml(titleText)}</b><p>${escapeHtml(message)}</p></div>`;
 }
@@ -7127,6 +7382,7 @@ function renderWritingResult(output) {
   if (title) title.textContent = output.title;
   if (status) status.textContent = output.status;
   if (!grid) return;
+  updateWritingInputFocus(true);
   const [nextLabel, nextText] = output.next;
   grid.innerHTML = `
     <div class="writing-next-card">
@@ -7239,6 +7495,7 @@ function renderWritingReview() {
   const status = document.getElementById("writingOutputStatus");
   const grid = document.getElementById("writingOutputGrid");
   if (!grid || !review) return;
+  updateWritingInputFocus(true);
   const ranges = locateWritingRanges(review.text, review.issues);
   const remaining = ranges.length;
   if (title) title.textContent = "Check your writing";
@@ -7322,7 +7579,7 @@ async function runWritingCoach() {
         const status = document.getElementById("writingOutputStatus");
         if (title) title.textContent = "Check your writing";
         if (status) status.textContent = "All clear";
-        writingNotice("Looks clean!", "KiddieGPT didn't find grammar or spelling problems. Nice work.");
+        writingNotice("Looks clean!", "KiddieGPT didn't find grammar or spelling problems. Nice work.", true);
       } else {
         renderWritingReview();
       }
@@ -7374,6 +7631,8 @@ function renderParentPinArea() {
 }
 
 async function handleParentPinAction(event) {
+  const token = portalToken;
+  if (!hasSettingsAccess(token)) return;
   const setBtn = event.target.closest("#parentPinSet");
   const removeBtn = event.target.closest("#parentPinRemove");
   if (!setBtn && !removeBtn) return;
@@ -7386,10 +7645,12 @@ async function handleParentPinAction(event) {
   if (button.disabled) return;
   button.disabled = true;
   const password = document.getElementById("parentLockPassword");
+  const childId = portalSession?.childId;
   try {
     await portalFetch("/api/parent/lock", { method: "POST", body: setBtn
-      ? { action: "setup", pin, childId: portalSession?.childId, parentPassword: password?.value || "" }
-      : { action: "answer-lock", pin, childId: portalSession?.childId, enabled: !mathAnswerGate } });
+      ? { action: "setup", pin, childId, parentPassword: password?.value || "" }
+      : { action: "answer-lock", pin, childId, enabled: !mathAnswerGate } });
+    if (!hasSettingsAccess(token) || childId !== portalSession?.childId) return;
     if (portalSession) portalSession.parentLockConfigured = true;
     mathParentPinHash = "server";
     if (setBtn) mathAnswerGate = true;
@@ -7453,6 +7714,7 @@ function renderChildSelect() {
 }
 
 async function onChildSelectChange(event) {
+  if (!hasSettingsAccess()) return;
   const id = event.target.value;
   if (portalSession) portalSession.childId = id;
   const switched = switchLearningOwner();
@@ -7487,12 +7749,13 @@ async function renderVoiceSelect() {
   const select = document.getElementById("studentVoiceSelect");
   if (!select) return;
   const list = allowedVoices();
+  const token = portalToken;
   const settings = await getSettings();
   let current = String(settings.studentVoice || "").trim().toLowerCase();
   // Saved voice no longer approved -> reset to the (admin) default and persist.
   if (!list.includes(current)) {
     current = defaultVoice();
-    await saveSettings({ studentVoice: current });
+    if (hasSettingsAccess(token)) await saveSettings({ studentVoice: current });
   }
   select.innerHTML = list.map(voice => (
     `<option value="${escapeHtml(voice)}"${voice === current ? " selected" : ""}>${escapeHtml(voiceLabel(voice))}</option>`
@@ -7500,6 +7763,7 @@ async function renderVoiceSelect() {
 }
 
 async function onVoiceSelectChange(event) {
+  if (!hasSettingsAccess()) return;
   markSettingsDirty();
   const voice = resolveVoice(event.target.value);
   await saveSettings({ studentVoice: voice });
@@ -7572,12 +7836,13 @@ document.getElementById("studentGoals")?.addEventListener("click", async event =
 
 function initSettingsTool() {
   document.getElementById("saveSettingsButton")?.addEventListener("click", saveSettingsForm);
-  document.getElementById("clearOpenAIButton")?.addEventListener("click", clearOpenAISettings);
-  document.getElementById("testOpenAIButton")?.addEventListener("click", testOpenAIKey);
+  document.getElementById("clearOpenAIButton")?.addEventListener("click", () => { if (hasSettingsAccess()) void clearOpenAISettings(); });
+  document.getElementById("testOpenAIButton")?.addEventListener("click", () => { if (hasSettingsAccess()) void testOpenAIKey(); });
   document.getElementById("childSelect")?.addEventListener("change", onChildSelectChange);
   document.getElementById("studentVoiceSelect")?.addEventListener("change", onVoiceSelectChange);
   document.getElementById("signOutButton")?.addEventListener("click", handleAuthButton);
   document.getElementById("mathAnswerGateToggle")?.addEventListener("change", event => {
+    if (!hasSettingsAccess()) return;
     markSettingsDirty();
     mathAnswerGate = event.target.checked;
     mathAnswersRevealed = false;
@@ -7592,8 +7857,11 @@ function initSettingsTool() {
     });
   });
   document.getElementById("clearGeneratedAudioButton")?.addEventListener("click", () => {
+    if (!hasSettingsAccess()) return;
     // Stop pressed / reset: cancel any in-flight request and tear down v2 + legacy.
     cancelTutorRequest();
+    for (const entry of teachResults.values()) entry.audio = {};
+    renderTutorRefreshControl();
     resetTutorPlayer();
     if (tutorAudioUrl) URL.revokeObjectURL(tutorAudioUrl);
     tutorAudioUrl = "";
@@ -7604,6 +7872,7 @@ function initSettingsTool() {
     updateSettingsStatus("Generated tutor audio cleared from this session.", "blue");
   });
   document.getElementById("clearStudyCacheButton")?.addEventListener("click", () => {
+    if (!hasSettingsAccess()) return;
     currentStudyPack = null;
     selectedPdfFile = null;
     currentSourceText = "";
@@ -7613,20 +7882,26 @@ function initSettingsTool() {
     renderMissionCards();
     renderMissionQuiz();
     updateMissionReadUi();
-    updateTutorSourceSummary();
+    updateMissionInputFocus();
+    updateTeachMissionOption();
     updateSettingsStatus("Study mission and cached source cleared.", "blue");
   });
   document.getElementById("clearAllDataButton")?.addEventListener("click", async () => {
+    if (!hasSettingsAccess()) return;
     ++mathSolveToken;
     mathBackgroundAbortController?.abort();
     mathBackgroundAbortController = null;
-    clearTimeout(activitySaveTimer);
     clearTimeout(activitySyncTimer);
     // Wipe on-device learning data (activity/stars/cached packs). Keeps sign-in.
     activityCache = {};
     try { extensionApi?.storage?.local?.remove?.(activityStorageKey); } catch {}
     try { localStorage.removeItem(activityStorageKey); } catch {}
     currentStudyPack = null;
+    selectedExplainFile = null;
+    clearTeachResults();
+    renderScreenshot(null);
+    renderExplainFilePill();
+    updateTeachMissionOption();
     selectedPdfFile = null;
     currentSourceText = "";
     currentSourceKey = "";
@@ -7649,6 +7924,7 @@ function initSettingsTool() {
     renderMissionCards();
     renderMissionQuiz();
     updateMissionReadUi();
+    updateMissionInputFocus();
     renderMathSolution();
     renderStars();
     updateSettingsStatus("All on-device learning data cleared.", "blue");
@@ -7849,23 +8125,18 @@ function parseOpenAIJson(text) {
       } catch { /* fall through to the throw below */ }
     }
   }
-  // Nothing parsed. Record what actually came back -- prose, a refusal, a
-  // malformed object and bad LaTeX escaping all reach here identically, and
-  // without a sample there is no way to tell them apart after the fact.
+  // Classify the failure without logging model output, which may quote student input.
   const sample = String(text || "").trim();
   const shape = !sample ? "empty"
     : (sample.startsWith("{") || sample.startsWith("[")) ? "json-like but unparseable"
     : /^(sorry|i'm|i am|unable|cannot|can't|i can)/i.test(sample) ? "refusal or apology"
     : "prose, not JSON";
-  // 3000, not 300: at 300 chars every stored sample cut off mid-string, so the
-  // only thing recoverable from it was "the model returned something JSON-ish".
-  // The parse error is almost never in the first 300 characters.
-  console.warn("Unparseable AI response", { shape, length: sample.length, head: sample.slice(0, 3000) });
-  reportIssue("ai_unparseable", shape + " | len=" + sample.length + " | " + sample.slice(0, 3000));
+  console.warn("Unparseable AI response", { shape, length: sample.length });
+  reportIssue("ai_unparseable", shape + " | len=" + sample.length);
   // Student-facing: no vendor name, no "JSON". It must also NOT blame the photo
   // — by the time we get here the tutor has usually read the page correctly and
   // the reply was mangled on the way back, so "take a clearer picture" sends the
-  // student off to fix something that is not broken. The shape/length/sample
+  // student off to fix something that is not broken. The shape and length
   // needed to debug it goes to reportIssue above, not to the child.
   const unreadable = new Error("KiddieGPT couldn't understand the reply that came back. Try again.");
   unreadable.code = "ai_unparseable";   // lets the caller show retry advice, not photo advice
@@ -7885,7 +8156,9 @@ function normalizeStudyPack(pack) {
 
 
 function renderPdfStudyPack(pack) {
+  if (currentStudyPack !== pack) clearTeachResults("mission");
   currentStudyPack = pack;
+  updateTeachMissionOption();
   showMissionFollowup();
   const remember = document.getElementById("missionReadRemember");
   if (remember) remember.textContent = pack.rememberThis || "";
@@ -7895,6 +8168,7 @@ function renderPdfStudyPack(pack) {
   if (counts) counts.innerHTML = `<span><b>${pack.quiz.length}</b> quiz</span><span><b>${pack.flashcards.length}</b> cards</span><span><b>1</b> read-aloud</span>`;
   const overview = document.getElementById("missionOverview");
   if (overview) overview.hidden = false;
+  updateMissionInputFocus();
   updateMissionReadUi();
 }
 
@@ -7918,24 +8192,6 @@ function hideMissionFollowup() {
   if (panel) panel.hidden = true;
   if (answer) answer.hidden = true;
   if (input) input.value = "";
-}
-
-function useSampleScreenshot() {
-  const sampleSvg = encodeURIComponent(`
-    <svg xmlns="http://www.w3.org/2000/svg" width="720" height="420" viewBox="0 0 720 420">
-      <rect width="720" height="420" fill="#fbfdf8"/>
-      <rect x="42" y="42" width="636" height="336" rx="24" fill="#ffffff" stroke="#dbe7df" stroke-width="4"/>
-      <text x="72" y="92" fill="#0b2d43" font-family="Arial" font-size="28" font-weight="700">Water Cycle Diagram</text>
-      <circle cx="170" cy="175" r="54" fill="#dce96a"/>
-      <path d="M310 244c44-66 116-66 160 0" fill="none" stroke="#0f8bf2" stroke-width="16" stroke-linecap="round"/>
-      <path d="M484 150h84l-28-28" fill="none" stroke="#004f48" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
-      <path d="M484 150h84l-28 28" fill="none" stroke="#004f48" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
-      <text x="96" y="272" fill="#29495b" font-family="Arial" font-size="22" font-weight="700">evaporation</text>
-      <text x="304" y="288" fill="#29495b" font-family="Arial" font-size="22" font-weight="700">condensation</text>
-      <text x="500" y="220" fill="#29495b" font-family="Arial" font-size="22" font-weight="700">precipitation</text>
-    </svg>
-  `);
-  renderScreenshot(`data:image/svg+xml;charset=utf-8,${sampleSvg}`);
 }
 
 function updateMathCaptureCard(state, detail = "") {
@@ -8036,7 +8292,10 @@ function injectSelectionOverlay(labelText, requestId) {
     box.style.height = `${height}px`;
   };
   const onKeydown = (event) => {
-    if (event.key === "Escape") cleanup();
+    if (event.key === "Escape") {
+      cleanup();
+      chrome.runtime.sendMessage({ type: "KIDDIEGPT_REGION_CANCELLED", requestId });
+    }
   };
   overlay.addEventListener("pointerdown", event => {
     if (event.button !== 0) return;
@@ -8060,7 +8319,10 @@ function injectSelectionOverlay(labelText, requestId) {
       devicePixelRatio: window.devicePixelRatio || 1
     };
     cleanup();
-    if (rect.width < 12 || rect.height < 12) return;
+    if (rect.width < 12 || rect.height < 12) {
+      chrome.runtime.sendMessage({ type: "KIDDIEGPT_REGION_CANCELLED", requestId });
+      return;
+    }
     chrome.runtime.sendMessage({ type: "KIDDIEGPT_MATH_REGION_SELECTED", rect, requestId });
   });
   document.addEventListener("keydown", onKeydown, true);
@@ -8092,9 +8354,13 @@ async function captureMathProblemRegion() {
   selectedMathFile = null;
   regionCaptureTarget = "math";
   const requestId = regionCaptureRequest = crypto.randomUUID();
+  const fail = message => {
+    if (requestId !== regionCaptureRequest) return;
+    regionCaptureRequest = "";
+    updateMathCaptureCard("unavailable", message);
+  };
   if (!extensionApi?.tabs?.query || !extensionApi?.scripting?.executeScript) {
-    selectedMathCapture = null;
-    captureMathVisibleTabFallback("Capturing the visible page instead...");
+    fail("Open KiddieGPT in Chrome to take a screenshot.");
     return;
   }
   updateMathCaptureCard("selecting");
@@ -8102,11 +8368,11 @@ async function captureMathProblemRegion() {
     if (requestId !== regionCaptureRequest) return;
     const tab = tabs?.[0];
     if (!tab?.id) {
-      captureMathVisibleTabFallback("Capturing the visible page instead...");
+      fail("Open a page and try again.");
       return;
     }
     if (isBlockedSiteUrl(tab.url)) {
-      updateMathCaptureCard("unavailable", activeTabIssueMessage("blocked"));
+      fail(activeTabIssueMessage("blocked"));
       return;
     }
     extensionApi.scripting.executeScript({
@@ -8114,220 +8380,84 @@ async function captureMathProblemRegion() {
       func: injectSelectionOverlay,
       args: ["the math problem", requestId]
     }, () => {
-      if (extensionApi.runtime.lastError && requestId === regionCaptureRequest) {
-        captureMathVisibleTabFallback("Chrome blocked area select, so KiddieGPT is capturing the visible page.");
+      if (extensionApi.runtime.lastError) {
+        fail("Try a regular web page or choose a local file.");
       }
     });
   });
 }
 
-async function captureMathVisibleTabFallback(message = "Capturing the visible page for math...") {
-  const ownerSignal = learningController.signal;
-  if (!requireSource("screenshot")) return;
-  selectedMathFile = null;
-  if (!extensionApi?.tabs?.captureVisibleTab) {
-    updateMathCaptureCard("unavailable", "Capture is available after installing KiddieGPT as a Chrome extension.");
-    return;
+async function captureSelectedRegion(rect, tab, isCurrent) {
+  async function confirmTab() {
+    const [active] = await extensionApi.tabs.query({ active: true, windowId: tab.windowId });
+    return isCurrent() && active?.id === tab.id && active.url === tab.url && !isBlockedSiteUrl(active.url);
   }
-  if (await activeTabIsBlocked()) {
-    updateMathCaptureCard("unavailable", activeTabIssueMessage("blocked"));
-    return;
-  }
-  updateMathCaptureCard("selecting", message);
-  extensionApi.tabs.captureVisibleTab({ format: "png" }, dataUrl => {
-    if (ownerSignal.aborted) return;
-    if (extensionApi.runtime.lastError || !dataUrl) {
-      selectedMathCapture = null;
-      updateMathCaptureCard("unavailable", "Chrome blocked this page. Try a normal webpage or upload the worksheet.");
-      return;
-    }
-    selectedMathCapture = dataUrl;
-      updateMathCaptureCard("full", "Visible page saved. Click Give Me Nudge when ready.");
-  });
+  if (!tab?.id || !await confirmTab()) throw new Error("Return to the page you were capturing and try again.");
+  const dataUrl = await extensionApi.tabs.captureVisibleTab(tab.windowId, { format: "png" });
+  if (!await confirmTab()) throw new Error("Return to the page you were capturing and try again.");
+  const cropped = await cropDataUrl(dataUrl, rect);
+  return isCurrent() ? cropped : null;
 }
 
-function finishMathRegionCapture(rect) {
-  const ownerSignal = learningController.signal;
-  if (!requireSource("screenshot")) return;
+async function finishMathRegionCapture(rect, tab, requestId) {
+  const isCurrent = () => regionCaptureRequest === requestId && sourceState.math === "screenshot" && sourceAllowed("screenshot");
+  if (!isCurrent()) return;
   selectedMathFile = null;
-  if (!extensionApi?.tabs?.captureVisibleTab) {
-    updateMathCaptureCard("unavailable");
-    return;
-  }
   updateMathCaptureCard("selecting", "Saving the selected math area...");
-  extensionApi.tabs.captureVisibleTab({ format: "png" }, async dataUrl => {
-    if (ownerSignal.aborted) return;
-    if (extensionApi.runtime.lastError || !dataUrl) {
-      updateMathCaptureCard("unavailable", "Could not capture this tab. Try uploading a file.");
-      return;
-    }
-    try {
-      const cropped = await cropDataUrl(dataUrl, rect);
-      if (ownerSignal.aborted) return;
-      selectedMathCapture = cropped;
-      updateMathCaptureCard("captured", "Selected area saved. Click Give Me Nudge when ready.");
-    } catch {
-      if (ownerSignal.aborted) return;
-      updateMathCaptureCard("unavailable", "Could not crop the selected area. Try again.");
-    }
-  });
-}
-
-// Explain screenshot uses the SAME drag-select-a-region flow as Math (rather than
-// grabbing the whole tab): click the card, drag a box around the diagram/worksheet,
-// and only that crop is sent to Explain.
-// Explain and Tutor share the capture machinery, so these two renderers have to
-// follow the target. Without this a Tutor capture put its "drag a box" state
-// into Explain's card and left Tutor's untouched.
-function captureTargetPreview() {
-  return document.getElementById(regionCaptureTarget === "read" ? "tutorShotPreview" : "screenshotPreview");
-}
-
-function setExplainCaptureSelecting() {
-  const preview = captureTargetPreview();
-  if (!preview) return;
-  const forTutor = regionCaptureTarget === "read";
-  preview.classList.remove("captured");
-  preview.classList.add("selecting");
-  preview.innerHTML = `<span class="math-capture-icon">▧</span><div><b>Drag around what to ${forTutor ? "read or teach" : "explain"}</b><small>A box is open on the page. Press Esc to cancel.</small></div>`;
-  if (!forTutor) setScreenshotStatus("Selecting", "blue");
-}
-
-// Off-limits page: refuse without capturing, and make sure nothing stale is kept.
-function showExplainBlocked() {
-  if (regionCaptureTarget === "read") selectedTutorCapture = null;
-  else selectedExplainCapture = null;
-  const preview = captureTargetPreview();
-  if (preview) {
-    preview.classList.remove("selecting", "captured");
-    preview.innerHTML = `<span class="math-capture-icon">!</span><div><b>Not a schoolwork page</b><small>${escapeHtml(activeTabIssueMessage("blocked"))}</small></div>`;
+  try {
+    const cropped = await captureSelectedRegion(rect, tab, isCurrent);
+    if (!cropped) return;
+    selectedMathCapture = cropped;
+    updateMathCaptureCard("captured", "Selected area saved. Click Give Me Nudge when ready.");
+  } catch {
+    if (isCurrent()) updateMathCaptureCard("unavailable", "Return to the page you were capturing and try again.");
   }
-  const observation = document.getElementById("screenshotObservation");
-  if (observation) observation.textContent = activeTabIssueMessage("blocked");
-  setScreenshotStatus("Blocked", "warn");
 }
 
-// A failed Tutor capture used to update Explain's status line, which the
-// student is not looking at. Put it in the box they just clicked.
-function setTutorCaptureError(message) {
-  const box = document.getElementById("tutorShotPreview");
-  if (!box) return;
-  box.classList.remove("captured");
-  box.classList.add("upload-error");
-  box.innerHTML = `<span class="math-capture-icon">!</span>
-    <div><b>Couldn't grab that</b><small>${escapeHtml(message || "Try again, or switch to Active tab.")}</small></div>`;
-}
-
-// Mirrors Explain's captured card: icon, wording, thumbnail.
-function renderTutorCapture(src) {
-  const box = document.getElementById("tutorShotPreview");
-  if (!box) return;
-  box.classList.remove("upload-error");
-  box.classList.add("captured");
-  box.innerHTML = src
-    ? `<span class="math-capture-icon">\u25A6</span>
-       <div><b>Screenshot ready</b><small>Tap to grab a different part of the page.</small></div>
-       <img class="math-capture-thumb" src="${src}" alt="">`
-    : `<span class="math-capture-icon">\u25A6</span>
-       <div><b>Screenshot part of the page</b><small>Click, then drag a box around what to read or teach.</small></div>`;
-  updateTutorSourceSummary();
-}
-
-function captureTutorRegion() {
-  if (!requireSource("screenshot")) return;
-  setToolSource("read", "screenshot");
-  regionCaptureTarget = "read";
-  captureExplainRegionCore();
-}
-
+// Teach Me uses the same region selector as Math, with its own preview.
 function captureExplainRegion() {
   if (!requireSource("screenshot")) return;
   setToolSource("explain", "screenshot");
   regionCaptureTarget = "explain";
-  captureExplainRegionCore();
-}
-
-// Shared by Explain and Tutor: identical overlay, crop and permission handling.
-// Only the target and the destination differ, and those are set by the caller.
-function captureExplainRegionCore() {
   const requestId = regionCaptureRequest = crypto.randomUUID();
+  const fail = message => {
+    if (requestId !== regionCaptureRequest) return;
+    regionCaptureRequest = "";
+    renderScreenshot(selectedExplainCapture, { title: "Couldn't capture this page", detail: message });
+  };
   if (!extensionApi?.tabs?.query || !extensionApi?.scripting?.executeScript) {
-    captureVisibleTab(); // dev/preview or restricted: fall back to full-tab capture
+    fail("Open KiddieGPT in Chrome to take a screenshot.");
     return;
   }
-  setExplainCaptureSelecting();
+  renderScreenshot(selectedExplainCapture, { title: "Drag around what you want to learn about", detail: "Press Esc on the page to cancel.", selecting: true });
   extensionApi.tabs.query({ active: true, currentWindow: true }, tabs => {
     if (requestId !== regionCaptureRequest) return;
     const tab = tabs?.[0];
-    if (!tab?.id) { captureVisibleTab(); return; }
-    if (isBlockedSiteUrl(tab.url)) { showExplainBlocked(); return; }
+    if (!tab?.id) { fail("Open a page and try again."); return; }
+    if (isBlockedSiteUrl(tab.url)) { fail(activeTabIssueMessage("blocked")); return; }
     extensionApi.scripting.executeScript({
-      target: { tabId: tab.id },
-      func: injectSelectionOverlay,
-      args: ["what you want explained", requestId]
+      target: { tabId: tab.id }, func: injectSelectionOverlay,
+      args: ["what you want to learn about", requestId]
     }, () => {
-      if (extensionApi.runtime.lastError && requestId === regionCaptureRequest) captureVisibleTab();
+      if (extensionApi.runtime.lastError) fail("Try a regular web page or choose a local file.");
     });
   });
 }
 
-function finishExplainRegionCapture(rect) {
-  const ownerSignal = learningController.signal;
-  if (!requireSource("screenshot")) return;
-  const forTutor = regionCaptureTarget === "read";
-  const fail = (short, detail) => {
-    if (forTutor) setTutorCaptureError(detail);
-    else setScreenshotStatus(short, "warn");
-  };
-  if (!extensionApi?.tabs?.captureVisibleTab) {
-    fail("Unavailable", "Screenshots aren't available here. Try Active tab or a local file.");
-    if (!forTutor) useSampleScreenshot();
-    return;
+async function finishExplainRegionCapture(rect, tab, requestId) {
+  const signal = teachSourceController.signal;
+  const isCurrent = () => !signal.aborted && regionCaptureRequest === requestId && sourceState.explain === "screenshot" && sourceAllowed("screenshot");
+  if (!isCurrent()) return;
+  try {
+    const cropped = await captureSelectedRegion(rect, tab, isCurrent);
+    if (!cropped) return;
+    if (cropped !== selectedExplainCapture) clearTeachResults("screenshot");
+    renderScreenshot(cropped);
+  } catch {
+    if (isCurrent()) renderScreenshot(selectedExplainCapture, {
+      title: "Couldn't capture this page", detail: "Return to the page you were capturing and try again."
+    });
   }
-  if (!forTutor) setScreenshotStatus("Capturing", "blue");
-  extensionApi.tabs.captureVisibleTab({ format: "png" }, async dataUrl => {
-    if (ownerSignal.aborted) return;
-    if (extensionApi.runtime.lastError || !dataUrl) {
-      fail("Use sample", "Couldn't read the page just then. Try again.");
-      if (!forTutor) useSampleScreenshot();
-      return;
-    }
-    try {
-      const cropped = await cropDataUrl(dataUrl, rect);
-      if (ownerSignal.aborted) return;
-      renderScreenshot(cropped);
-    } catch {
-      if (ownerSignal.aborted) return;
-      fail("Try again", "That selection couldn't be cropped. Try dragging a slightly bigger box.");
-    }
-  });
-}
-
-async function captureVisibleTab() {
-  const ownerSignal = learningController.signal;
-  if (!requireSource("screenshot")) return;
-  showPanel("screenshot");
-  setToolSource("explain", "screenshot");
-  setScreenshotStatus("Capturing", "blue");
-  const blocked = await activeTabIsBlocked();
-  if (ownerSignal.aborted) return;
-  if (blocked) { showExplainBlocked(); return; }
-
-  if (!extensionApi?.tabs?.captureVisibleTab) {
-    setScreenshotStatus("Unavailable", "warn");
-    useSampleScreenshot();
-    return;
-  }
-
-  extensionApi.tabs.captureVisibleTab({ format: "png" }, dataUrl => {
-    if (ownerSignal.aborted) return;
-    if (extensionApi.runtime.lastError || !dataUrl) {
-      setScreenshotStatus("Use sample", "warn");
-      useSampleScreenshot();
-      return;
-    }
-    renderScreenshot(dataUrl);
-  });
 }
 
 document.addEventListener("click", event => {
@@ -8424,8 +8554,7 @@ document.addEventListener("click", event => {
   const action = event.target.closest("[data-action]");
   if (action?.dataset.action === "math-capture-region") captureMathProblemRegion();
   if (action?.dataset.action === "capture-screenshot") captureExplainRegion();
-  if (action?.dataset.action === "capture-tutor-screenshot") captureTutorRegion();
-  if (action?.dataset.action === "mock-screenshot") useSampleScreenshot();
+  if (action?.dataset.action === "teach-mission") openTeachFromMission();
 
   if (event.target.closest("#pdfBrowseButton")) event.preventDefault();
   if (event.target.closest("#pdfBuildButton")) event.preventDefault();
@@ -8436,7 +8565,7 @@ document.addEventListener("click", event => {
   if (event.target.closest("#clearStudyCacheButton")) event.preventDefault();
 });
 
-extensionApi?.runtime?.onMessage?.addListener((message) => {
+extensionApi?.runtime?.onMessage?.addListener((message, sender) => {
   if (message?.type === "KIDDIEGPT_ACCESS_CHANGED") {
     void syncOpenPanelAccess();
     return;
@@ -8459,13 +8588,30 @@ extensionApi?.runtime?.onMessage?.addListener((message) => {
     return;
   }
   if (message?.type === "KIDDIEGPT_MATH_REGION_SELECTED" && message.rect && regionCaptureRequest && message.requestId === regionCaptureRequest) {
+    const id = regionCaptureRequest;
+    const finish = regionCaptureTarget === "explain" ? finishExplainRegionCapture : finishMathRegionCapture;
+    void finish(message.rect, sender.tab, id).finally(() => {
+      if (regionCaptureRequest === id) regionCaptureRequest = "";
+    });
+  }
+  if (message?.type === "KIDDIEGPT_REGION_CANCELLED" && regionCaptureRequest && message.requestId === regionCaptureRequest) {
     regionCaptureRequest = "";
-    if (regionCaptureTarget === "explain" || regionCaptureTarget === "read") finishExplainRegionCapture(message.rect);
-    else finishMathRegionCapture(message.rect);
+    if (regionCaptureTarget === "explain" && sourceState.explain === "screenshot") renderScreenshot(selectedExplainCapture);
   }
 });
 
-window.addEventListener("focus", () => { void syncOpenPanelAccess(); });
+function refreshVisibleTeachPage() {
+  if (currentView === "teach" && sourceState.explain === "page") void refreshExplainTabKind();
+}
+
+extensionApi?.tabs?.onActivated?.addListener(refreshVisibleTeachPage);
+extensionApi?.tabs?.onUpdated?.addListener((id, change, tab) => {
+  if (tab.active && (change.status === "complete" || change.title)) refreshVisibleTeachPage();
+});
+window.addEventListener("focus", () => {
+  void syncOpenPanelAccess();
+  refreshVisibleTeachPage();
+});
 document.getElementById("planBannerRefresh")?.addEventListener("click", async (event) => {
   const button = event.currentTarget;
   if (button.disabled) return;
@@ -8481,11 +8627,13 @@ document.getElementById("planBannerRefresh")?.addEventListener("click", async (e
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) void syncOpenPanelAccess();
 });
+window.addEventListener("online", () => scheduleActivitySync(0));
 setInterval(() => { void syncOpenPanelAccess(); }, 60000);
 
 renderActivityDashboard();
 loadStars();
 
+initInputFocusControls();
 initPdfTool();
 initCardsTool();
 initMathTool();
@@ -8525,7 +8673,8 @@ getSettings().then(data => {
     });
   });
   setToolSource("pdf", data.pdfSource || "file");
-  setToolSource("read", data.readSource || data.pdfSource || "file");
+  const teachSource = data.explainSource || (data.activeView === "read" && data.readSource !== "browser" ? data.readSource : "page") || "page";
+  setToolSource("explain", teachSource, { restore: true });
   tutorLessonMinutes = TutorVoice.normalizeLessonMinutes(data.tutorLessonMinutes);
   if (data.tutorMode) setTutorMode(data.tutorMode);
   updateTutorLengthUi();

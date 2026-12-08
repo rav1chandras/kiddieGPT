@@ -43,8 +43,8 @@ fi
 if grep -rqE "localhost:[0-9]+|127\.0\.0\.1" "$STAGE" --include="*.js" --include="*.html"; then
   echo "WARNING: build references localhost — check this is intentional." >&2
 fi
-# sidepanel.html loads local-settings.js; absent in the build it 404s harmlessly and
-# portalBaseUrl() falls back to PORTAL_BASE_URL. Just confirm that fallback exists.
+# Remove the dev-only script reference as well as excluding the file itself.
+sed '/<script src="local-settings\.js"><\/script>/d' sidepanel.html > "$STAGE/sidepanel.html"
 grep -q "PORTAL_BASE_URL" "$STAGE/sidepanel.js" || {
   echo "ERROR: PORTAL_BASE_URL fallback missing from sidepanel.js." >&2; exit 1; }
 
