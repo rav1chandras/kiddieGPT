@@ -160,11 +160,17 @@ test("extension progress survives a lost upload and reaches the correct parent s
       };
       const originalLog = console.log;
       let loginCode;
+      let recoveryCode;
       console.log = (...args) => {
         const message = String(args[0]);
-        if (message.startsWith(`[mock-email] to=${email} |`) && message.includes("Your sign-in code:")) {
-          loginCode = message.match(/Your sign-in code: (\d{6})/)?.[1];
-        } else originalLog(...args);
+        if (message.startsWith(`[mock-email] to=${email} |`)) {
+          const signIn = message.match(/Your KiddieGPT extension sign-in code: (\d{6})/)?.[1];
+          const reset = message.match(/Your KiddieGPT Parent Lock reset code: (\d{6})/)?.[1];
+          if (signIn) loginCode = signIn;
+          if (reset) recoveryCode = reset;
+          if (signIn || reset) return;
+        }
+        originalLog(...args);
       };
       globalThis.fetch = async (url, options) => {
         if (url === "https://api.openai.com/v1/moderations") {
@@ -347,9 +353,76 @@ test("extension progress survives a lost upload and reaches the correct parent s
 
         await page.bringToFront();
         await nav("settings");
+        const lockSettings = page.locator("#settings-parent-lock");
+        const hideAnswers = lockSettings.getByRole("switch", { name: "Hide answers" });
+        const screenshots = lockSettings.getByRole("checkbox", { name: "Screenshots" });
+        const unlockSettings = async (code = pin) => {
+          await lockSettings.getByRole("button", { name: "Unlock to edit" }).click();
+          await page.locator("#parentLockDialog").getByLabel("Parent PIN", { exact: true }).fill(code);
+          await page.getByRole("button", { name: "Unlock", exact: true }).click();
+          await page.locator("#parentLockDialog").waitFor({ state: "hidden" });
+        };
+        assert.equal(await page.locator("#settingsPanel section").first().getAttribute("id"), "settings-parent-lock");
+        assert.equal(await hideAnswers.isDisabled(), true);
+        assert.equal(await screenshots.isDisabled(), true);
+        await unlockSettings();
+        await hideAnswers.uncheck();
+        await screenshots.uncheck();
+        await lockSettings.getByRole("button", { name: "Save changes" }).click();
+        await lockSettings.getByText("Changes saved. Parent Lock is locked.").waitFor();
+        assert.equal(await hideAnswers.isDisabled(), true);
+        assert.equal(await hideAnswers.isChecked(), false);
+        assert.equal(await screenshots.isChecked(), false);
+        const controls = await request("/api/entitlements/me", { token: parent });
+        assert.equal(controls.children[0].answerLockEnabled, false);
+        assert.equal(controls.children[0].sourcePermissions.screenshot, false);
+
+        await unlockSettings();
+        await hideAnswers.check();
+        await lockSettings.getByRole("button", { name: "Cancel", exact: true }).click();
+        assert.equal(await hideAnswers.isDisabled(), true);
+        assert.equal(await hideAnswers.isChecked(), false);
+        await unlockSettings();
+        await page.locator("#childSelect").selectOption(sibling.id);
+        await page.waitForFunction(() => document.querySelector('[data-source-permission="screenshot"]').checked);
+        assert.equal(await hideAnswers.isDisabled(), true);
+        assert.equal(await screenshots.isChecked(), true);
+        await page.locator("#childSelect").selectOption(child.id);
+        await page.waitForFunction(() => !document.querySelector('[data-source-permission="screenshot"]').checked);
+        assert.equal(await screenshots.isChecked(), false);
+
+        assert.equal(await lockSettings.getByRole("button", { name: /Change PIN|Forgot PIN/ }).count(), 0);
+        const unlockDialog = page.getByRole("dialog", { name: "Unlock Parent Lock" });
+        await lockSettings.getByRole("button", { name: "Unlock to edit" }).click();
+        await unlockDialog.getByRole("button", { name: "Forgot PIN?" }).click();
+        const emailCode = page.getByLabel("Email verification code");
+        await emailCode.waitFor();
+        assert.ok(recoveryCode, "email recovery sends a separately labeled code");
+        await emailCode.fill(recoveryCode);
+        await page.getByRole("button", { name: "Verify", exact: true }).click();
+        await page.getByLabel("New Parent PIN").fill("456789");
+        await page.getByRole("button", { name: "Save PIN", exact: true }).click();
+        await lockSettings.getByText("Parent PIN saved. Parent Lock is locked.").waitFor();
+        assert.equal(await screenshots.isChecked(), false);
+        await lockSettings.getByRole("button", { name: "Unlock to edit" }).click();
+        await unlockDialog.getByRole("button", { name: "Change PIN", exact: true }).click();
+        const changePin = page.getByRole("dialog", { name: "Change Parent Lock PIN" });
+        await changePin.getByLabel("Current PIN", { exact: true }).fill("456789");
+        await changePin.getByLabel("New PIN (4–6 digits)", { exact: true }).fill("753159");
+        await changePin.getByLabel("Confirm new PIN", { exact: true }).fill("753160");
+        await changePin.getByRole("button", { name: "Save new PIN" }).click();
+        await changePin.getByText("The new PINs don't match.").waitFor();
+        await changePin.getByLabel("Confirm new PIN", { exact: true }).fill("753159");
+        await changePin.getByRole("button", { name: "Save new PIN" }).click();
+        await lockSettings.getByText("PIN changed. Parent Lock is locked.").waitFor();
+        assert.equal(await hideAnswers.isDisabled(), true);
+        assert.equal(await hideAnswers.isChecked(), false);
+        assert.equal(await screenshots.isChecked(), false);
+        await unlockSettings("753159");
+        await lockSettings.getByRole("button", { name: "Cancel", exact: true }).click();
+        await page.setViewportSize({ width: 345, height: 900 });
+        assert.equal(await lockSettings.evaluate(el => el.scrollWidth > el.clientWidth), false);
         await page.getByRole("button", { name: "Simple", exact: true }).click();
-        await page.getByRole("button", { name: "Save", exact: true }).click();
-        await page.getByText("Settings saved.", { exact: true }).waitFor();
         await page.getByRole("button", { name: "Sign out", exact: true }).click();
         await page.locator("#settingsPanel").waitFor({ state: "hidden" });
         await nav("settings");

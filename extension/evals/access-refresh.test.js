@@ -24,7 +24,7 @@ function useSection(from, to) {
 useSection('async function refreshEntitlement()', 'async function getUsageLimits()');
 useSection('function hasSettingsAccess(', 'function showPanel(');
 useSection('async function portalSignOut()', 'function normalizeChildren(');
-useSection('async function saveSettingsForm()', 'async function clearOpenAISettings(');
+useSection('let parentPinPrompt =', '// ---- Student selector:');
 useSection('async function onVoiceSelectChange(', 'let starsTotal');
 useSection('function setPreferenceTab(', 'const SOURCE_BLURBS');
 (async () => {
@@ -48,19 +48,15 @@ useSection('function setPreferenceTab(', 'const SOURCE_BLURBS');
 
   box.portalSession = { entitled: true };
   box.currentView = 'settings';
-  let finishSettingsRead;
-  box.document = { getElementById: () => null };
-  box.getSettings = () => new Promise(resolve => { finishSettingsRead = resolve; });
   let saves = 0;
   box.saveSettings = () => { saves++; };
-  const pendingSave = box.saveSettingsForm();
   await box.portalSignOut();
   assert.equal(box.currentView, 'dashboard', 'Signing out closes Settings');
-  finishSettingsRead({ explanationStyle: 'Simple' });
-  await pendingSave;
-  await box.saveSettingsForm();
+  box.portalFetch = () => { saves++; };
+  vm.runInContext("parentSettingsEdit = { token: 'session', childId: '1' }", box);
+  await box.saveParentLockSettings({ preventDefault() {} });
   await box.onVoiceSelectChange({});
   box.setPreferenceTab({});
-  assert.equal(saves, 0, 'Neither queued nor new Settings writes run after sign-out');
+  assert.equal(saves, 0, 'Settings and stale Parent Lock edits cannot save after sign-out');
   console.log('Access refresh passed: enrollment, offline, expiration, and Settings lockout on sign-out.');
 })().catch(error => { console.error(error); process.exitCode = 1; });

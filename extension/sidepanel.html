@@ -613,10 +613,47 @@
             </label>
             <div class="settings-topbar-actions">
               <button class="small-button" id="signOutButton" type="button">Sign out</button>
-              <button class="small-button primary-action" id="saveSettingsButton" type="button">Save</button>
             </div>
           </div>
           <div class="settings-note settings-status-line" id="settingsStatus" hidden></div>
+          <section class="panel panel-pad parent-lock-settings" id="settings-parent-lock" aria-labelledby="parentLockHeading">
+            <div class="parent-lock-head">
+              <span class="parent-lock-symbol" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s7-4 7-10V5l-7-3-7 3v7c0 6 7 10 7 10Z"/><path d="m9 12 2 2 4-4"/></svg></span>
+              <div class="parent-lock-heading">
+                <h3 id="parentLockHeading">Parent Lock</h3>
+                <span id="parentLockState" role="status">Locked</span>
+              </div>
+              <button id="parentLockOpen" class="small-button primary-action" type="button" aria-haspopup="dialog">Unlock to edit</button>
+            </div>
+            <form id="parentLockSettingsForm">
+              <fieldset id="parentLockRules" disabled aria-label="Parent Lock settings">
+                <label class="parent-lock-answer">
+                  <span><b>Hide answers</b><small>Require the PIN to see full Math solutions.</small></span>
+                  <span class="parent-lock-switch">
+                    <input type="checkbox" id="mathAnswerGateToggle" role="switch" aria-label="Hide answers" checked />
+                    <span aria-hidden="true"></span>
+                  </span>
+                </label>
+                <fieldset class="source-permission-settings" id="sourcePermissionSettings">
+                  <legend>Allowed sources</legend>
+                  <div class="source-permission-checks">
+                    <label><input type="checkbox" data-source-permission="activeTab" checked> Active tab</label>
+                    <label><input type="checkbox" data-source-permission="screenshot" checked> Screenshots</label>
+                    <label><input type="checkbox" data-source-permission="localFile" checked> Local files</label>
+                    <label><input type="checkbox" data-source-permission="phoneScan" checked> Phone scans</label>
+                  </div>
+                </fieldset>
+              </fieldset>
+              <div class="parent-lock-footer" id="parentLockFooter" hidden>
+                <button id="parentLockCancel" class="small-button" type="button">Cancel</button>
+                <button id="parentLockSave" class="small-button primary-action" type="submit" disabled>Save changes</button>
+              </div>
+            </form>
+            <p id="parentLockMessage" class="parent-lock-message" role="status" hidden></p>
+          </section>
+          <dialog id="parentLockDialog" aria-labelledby="parentLockDialogHeading">
+            <div id="parentPinArea"></div>
+          </dialog>
           <section class="panel panel-pad" id="settings-student">
             <div class="settings-section-head"><h3>Student</h3></div>
             <div class="settings-form">
@@ -628,26 +665,6 @@
                 <div class="settings-row-label"><b>Tutor voice</b><small>Used for read-aloud and tutor audio.</small></div>
                 <select id="studentVoiceSelect" class="settings-select" aria-label="Tutor voice"></select>
               </div>
-              <div class="settings-row">
-                <div class="settings-row-label"><b>Math answers</b><small>Show worked steps first; reveal the answer after.</small></div>
-                <label class="settings-toggle"><input type="checkbox" id="mathAnswerGateToggle" checked /><span>Hide answer</span></label>
-              </div>
-              <div class="settings-row">
-                <div class="settings-row-label"><b>Parent lock</b><small id="parentPinNote">Set a PIN so only a parent can reveal answers.</small></div>
-                <div class="parent-pin" id="parentPinArea"></div>
-              </div>
-              <fieldset class="source-permission-settings" id="sourcePermissionSettings">
-                <legend>Allowed sources</legend>
-                <div class="source-permission-checks">
-                  <label><input type="checkbox" data-source-permission="activeTab" checked> Active tab</label>
-                  <label><input type="checkbox" data-source-permission="screenshot" checked> Screenshots</label>
-                  <label><input type="checkbox" data-source-permission="localFile" checked> Local files</label>
-                  <label><input type="checkbox" data-source-permission="phoneScan" checked> Phone scans</label>
-                </div>
-                <p id="sourcePermissionHelp">Enter the Parent Lock PIN above to save changes.</p>
-                <button id="saveSourcePermissions" type="button" class="small-button">Save source permissions</button>
-                <small id="sourcePermissionStatus" role="status"></small>
-              </fieldset>
             </div>
           </section>
           <section class="panel panel-pad" id="settings-privacy">

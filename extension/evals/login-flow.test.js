@@ -18,7 +18,7 @@ const signupEmails = [];
 const gate = { querySelector: node, classList: { add() {}, remove() {} },
   set innerHTML(value) { html = value; nodes.clear(); }, get innerHTML() { return html; } };
 const box = {
-  setTimeout, clearTimeout, AbortController, Date,
+  setTimeout, clearTimeout, AbortController, Date, URL,
   otpState: { step: 'email' }, authConfig: {}, gateMethod: 'code',
   PORTAL_EMAIL_KEY: 'email', portalBaseUrl: () => 'https://example.test',
   fetch: async () => ({ ok: true, json: async () => ({ ok: true }) }),
@@ -31,6 +31,7 @@ const box = {
 };
 vm.createContext(box);
 vm.runInContext(source.slice(source.indexOf('async function requestOtp('), source.indexOf('async function verifyOtp(')), box);
+vm.runInContext(source.slice(source.indexOf('function otpVerificationMessage('), source.indexOf('async function portalSignOut(')), box);
 vm.runInContext(source.slice(source.indexOf('function renderPortalGate('), source.indexOf('function renderPortalState(')), box);
 (async () => {
   box.renderPortalGate('login', '');
@@ -41,9 +42,28 @@ vm.runInContext(source.slice(source.indexOf('function renderPortalGate('), sourc
   assert.match(html, /id="kg-gate-code"/);
   assert.match(html, /Verify code/);
   assert.equal(node('#kg-gate-code').focused, true);
+  for (const [code, status, message] of [
+    ['otp_mismatch', 400, /newest extension sign-in code/],
+    ['otp_expired', 400, /expired or was already used/],
+    ['otp_attempts_exhausted', 400, /Too many attempts/],
+    ['rate_limit', 429, /^Too many attempts\. Try again in 5 minutes\.$/],
+    ['server_unavailable', 503, /Check your connection/]
+  ]) {
+    box.verifyOtp = async () => { throw new box.PortalError(code, status); };
+    await node('#kg-gate-form').listeners.submit({ preventDefault() {} });
+    assert.match(node('#kg-gate-status').textContent, message);
+  }
+  assert.match(box.otpVerificationMessage({ code: 'otp_mismatch' }, { recovery: true }), /Parent Lock reset code/);
+  assert.match(box.otpVerificationMessage({ code: 'otp_mismatch' }, { reviewCode: true }), /test code shown above/);
   node('#kg-gate-changeemail').listeners.click();
   assert.equal(box.otpState.step, 'email');
   assert.match(html, /Email me a code/);
+
+  box.portalBaseUrl = () => 'http://localhost:8080';
+  box.fetch = async () => ({ ok: true, json: async () => ({ ok: true, mode: 'mock' }) });
+  await node('#kg-gate-form').listeners.submit({ preventDefault() {} });
+  assert.match(html, /extension sign-in code<\/b> in Docker logs/);
+  node('#kg-gate-changeemail').listeners.click();
 
   box.fetch = async () => ({ ok: false, status: 404, json: async () => { throw new SyntaxError('Not JSON'); } });
   await node('#kg-gate-form').listeners.submit({ preventDefault() {} });

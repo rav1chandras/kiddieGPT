@@ -197,7 +197,11 @@ test("private files, family writes, admin access, captures, and math solutions r
     for (let i = 0; i < 6; i++) {
       await json("/api/auth/otp/request", "POST", { email: "missing@gmail.com" }, undefined, 404);
     }
-    await json("/api/auth/otp/request", "POST", { email: "missing@gmail.com" }, undefined, 429);
+    const limited = await call("/api/auth/otp/request", "POST", { email: "missing@gmail.com" });
+    assert.equal(limited.status, 429);
+    assert.deepEqual(await limited.json(), { error: "Too many attempts. Try again in 5 minutes." });
+    const retrySeconds = Number(limited.headers.get("Retry-After"));
+    assert.ok(retrySeconds > 0 && retrySeconds <= 300);
   } finally {
     realtimeSpeech.synthesizeRealtimeSpeech = originalSpeech;
     globalThis.fetch = realFetch;

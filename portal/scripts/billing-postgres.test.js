@@ -66,6 +66,19 @@ test("Postgres advisory locks and two server instances preserve upgrade/refund s
     assert.deepEqual(uploads.map(upload => upload.status), [200, 200]);
     assert.equal((await data()).studentProgress.find(row => row.childId === childId).bucket.mathSolved, 3,
       "concurrent progress uploads on separate servers must both contribute");
+    const pin = "654321";
+    assert.equal((await call(first, "/api/parent/lock", { action: "setup", childId, pin, parentPassword: "test-password" }, token)).status, 200);
+    const unlocked = await call(first, "/api/parent/lock", { action: "unlock-settings", childId, pin }, token);
+    assert.equal(unlocked.status, 200);
+    const changes = {
+      action: "save-settings", childId, enabled: false, grant: unlocked.data.grant,
+      permissions: { activeTab: true, screenshot: false, localFile: true, phoneScan: false }
+    };
+    const settingsSaves = await Promise.all([first, second].map(base => call(base, "/api/parent/lock", changes, token)));
+    assert.deepEqual(settingsSaves.map(save => save.status).sort(), [200, 409], "an edit grant can only be spent once across instances");
+    const savedControls = (await data()).families.find(f => f.email === email).children[0];
+    assert.equal(savedControls.answerLockEnabled, false);
+    assert.deepEqual(savedControls.sourcePermissions, changes.permissions);
     const db = await data();
     const f = db.families.find(f => f.email === email);
     Object.assign(f, { subscriptionStatus: "active", paymentStatus: "paid", plan: "Family Monthly", stripeSubscriptionId: "sub_mock_pg", stripePaymentId: "pi_mock_pg", lastPaymentAt: new Date(Date.now()-5*86400000).toISOString(), lastPaymentAmountCents: 1900, currentPeriodEnd: new Date(Date.now()+20*86400000).toISOString() });

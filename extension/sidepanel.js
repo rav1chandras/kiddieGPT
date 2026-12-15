@@ -261,7 +261,8 @@ async function requestOtp(email, recovery = false) {
   if (!response.ok || !data.ok) throw new PortalError(data.error || "otp_request_failed", response.status, data);
   if (recovery) return { ok: true };
   // Only the server can grant on-screen reviewer codes.
-  otpState = { step: "code", email: clean, sentCode: data.testCode || "", sentAt: Date.now() };
+  const localCode = data.mode === "mock" && ["localhost", "127.0.0.1", "[::1]"].includes(new URL(portalBaseUrl()).hostname);
+  otpState = { step: "code", email: clean, sentCode: data.testCode || "", sentAt: Date.now(), localCode };
   return { ok: true, testCode: data.testCode || "" };
   } finally {
     clearTimeout(timeout);
@@ -276,12 +277,30 @@ async function verifyOtp(email, code, recovery = false) {
     body: JSON.stringify({ email: clean, otp: String(code || "").trim() })
   });
   const data = await response.json().catch(() => ({}));
-  if (!response.ok || !data.token) throw new PortalError(data.error || "bad_code", response.status, data);
+  if (!response.ok || !data.token) throw new PortalError(data.code || data.error || "bad_code", response.status, data);
   if (recovery) return { token: data.token };
   portalToken = data.token; // real portal bearer token
   await storageSet({ [PORTAL_TOKEN_KEY]: portalToken, [PORTAL_EMAIL_KEY]: clean });
   otpState = { step: "email", email: "", sentCode: "" };
   return { token: portalToken };
+}
+
+function otpVerificationMessage(error, { recovery = false, reviewCode = false } = {}) {
+  const code = error?.code;
+  if (code === "otp_expired" || code === "Code expired. Request a new one.") {
+    return "That code expired or was already used. Request a new one.";
+  }
+  if (code === "otp_attempts_exhausted" || code === "Too many attempts. Request a new code.") {
+    return "Too many attempts. Request a new code.";
+  }
+  if (code === "otp_mismatch" || code === "Incorrect code.") {
+    if (reviewCode) return "That code didn't match. Use the test code shown above.";
+    return recovery ? "That code didn't match. Use the newest Parent Lock reset code."
+      : "That code didn't match. Use the newest extension sign-in code, not a Parent Lock reset code.";
+  }
+  if (error?.status === 423) return friendlyError(error);
+  if (error?.status === 429) return "Too many attempts. Try again in 5 minutes.";
+  return "Couldn't verify the code right now. Check your connection and try again.";
 }
 
 async function portalSignOut() {
@@ -656,19 +675,6 @@ function renderSourcePermissions() {
     else control.removeAttribute("title");
   });
   renderExplainPageBox();
-  const settings = document.getElementById("sourcePermissionSettings");
-  const signature = JSON.stringify([portalSession?.email, portalSession?.childId, permissions]);
-  if (settings && settings.dataset.sourceSignature !== signature) {
-    settings.dataset.sourceSignature = signature;
-    document.querySelectorAll("[data-source-permission]").forEach(input => { input.checked = permissions[input.dataset.sourcePermission] !== false; });
-    const parentPin = document.getElementById("parentPinInput");
-    if (parentPin) parentPin.value = "";
-    document.getElementById("sourcePermissionStatus").textContent = "";
-  }
-  const help = document.getElementById("sourcePermissionHelp");
-  if (help) help.textContent = portalSession?.parentLockConfigured
-    ? "Enter the Parent Lock PIN above to save changes."
-    : "Set up Parent Lock above before changing source permissions.";
   if (!sourceAllowed("qr")) {
     stopPhoneCapture();
     const qr = document.getElementById("mathQrCode");
@@ -684,28 +690,6 @@ document.addEventListener("click", event => {
   showSourceLockNotice();
 }, true);
 
-document.getElementById("saveSourcePermissions")?.addEventListener("click", async event => {
-  if (!hasSettingsAccess()) return;
-  const button = event.currentTarget;
-  const pin = document.getElementById("parentPinInput");
-  const status = document.getElementById("sourcePermissionStatus");
-  const childId = portalSession?.childId;
-  const token = portalToken;
-  if (!portalSession?.parentLockConfigured) { status.textContent = "Set up Parent Lock above first."; return; }
-  if (!childId || !/^\d{4,6}$/.test(pin?.value || "")) { status.textContent = "Enter the Parent Lock PIN above to save changes."; pin?.focus(); return; }
-  const permissions = Object.fromEntries(Array.from(document.querySelectorAll("[data-source-permission]")).map(input => [input.dataset.sourcePermission, input.checked]));
-  button.disabled = true;
-  status.textContent = "Saving…";
-  try {
-    const result = await portalFetch("/api/parent/source-permissions", { method: "PUT", body: { childId, permissions, pin: pin.value } });
-    if (!hasSettingsAccess() || token !== portalToken || childId !== portalSession?.childId) return;
-    const child = portalSession.children.find(c => c.id === childId);
-    if (child) child.sourcePermissions = result.permissions;
-    renderSourcePermissions();
-    status.textContent = "Source permissions saved for this student.";
-  } catch (error) { status.textContent = friendlyError(error); }
-  finally { pin.value = ""; button.disabled = false; }
-});
 function toolAcceptsSource(tool, source) {
   return (TOOL_SOURCES[tool] || []).includes(source);
 }
@@ -866,7 +850,7 @@ function resetLearningTools() {
     const input = document.getElementById(id);
     if (input) input.value = "";
   }
-  for (const id of ["parentPinInput", "parentLockPassword", "mathRevealPin", "pinResetCode", "pinResetNew"]) {
+  for (const id of ["parentPinInput", "parentLockPassword", "parentPinNew", "parentPinConfirm", "mathRevealPin", "pinResetCode", "pinResetNew"]) {
     const field = document.getElementById(id);
     if (field) field.value = "";
   }
@@ -1171,6 +1155,7 @@ function showPanel(name, options = {}) {
     showPortalGateForTool();
     panelName = "dashboard";
   }
+  if (currentView === "settings" && panelName !== "settings") closeParentLockSettings();
   const panelId = panels[panelName];
 
   document.querySelectorAll(".view-panel").forEach(panel => {
@@ -1186,7 +1171,7 @@ function showPanel(name, options = {}) {
   if (toolDetails[panelName]) {
     selectTool(panelName);
   }
-  if (panelName === "settings") { renderChildSelect(); renderVoiceSelect(); renderParentPinArea(); renderAuthButton(); }
+  if (panelName === "settings") { renderChildSelect(); renderVoiceSelect(); renderAuthButton(); }
   if (panelName === "dashboard") renderStars();
   // Ask the tab what it is each time Explain opens, so the card matches the tab
   // the student is actually looking at rather than the one they opened it on.
@@ -1270,7 +1255,6 @@ function setPreferenceTab(button) {
   if (!hasSettingsAccess()) return;
   const group = button.closest("[data-preference-group]");
   if (!group) return;
-  markSettingsDirty();
   group.querySelectorAll("button").forEach(tab => tab.classList.toggle("active", tab === button));
   saveSettings({ [group.dataset.preferenceGroup]: button.dataset.preferenceValue || button.textContent.trim() });
 }
@@ -1772,8 +1756,6 @@ function updateSettingsStatus(message, tone = "") {
 }
 
 async function loadSettingsForm() {
-  settingsDirty = false;
-  updateSaveButtonState();
   const settings = await getSettings();
   const toggle = document.getElementById("openaiDemoToggle");
   const keyInput = document.getElementById("openaiApiKeyInput");
@@ -1781,53 +1763,6 @@ async function loadSettingsForm() {
   if (toggle) toggle.checked = Boolean(settings.openaiDemoEnabled);
   if (keyInput) keyInput.value = settings.openaiApiKey || "";
   if (modelInput) modelInput.value = settings.openaiModel || MODELS.defaultText;
-}
-
-// The button used to report "Settings saved." whether or not anything had
-// happened, because student preferences already auto-save on change. A control
-// that always claims success teaches you to ignore it. It now reflects state:
-// disabled and reading "Saved" until something changes, then live.
-let settingsDirty = false;
-function markSettingsDirty() {
-  settingsDirty = true;
-  updateSaveButtonState();
-}
-function updateSaveButtonState() {
-  const button = document.getElementById("saveSettingsButton");
-  if (!button) return;
-  button.disabled = !settingsDirty;
-  button.textContent = settingsDirty ? "Save" : "Saved";
-}
-
-async function saveSettingsForm() {
-  const token = portalToken;
-  if (!hasSettingsAccess(token)) return;
-  const keyInput = document.getElementById("openaiApiKeyInput");
-  // The demo-key UI was removed; the key now comes from local-settings/portal.
-  // Only touch OpenAI settings when that UI is actually present (dev builds).
-  if (keyInput) {
-    const key = keyInput.value.trim();
-    const model = document.getElementById("openaiModelInput")?.value.trim() || MODELS.defaultText;
-    const enabled = Boolean(document.getElementById("openaiDemoToggle")?.checked);
-    await saveSettings({ openaiDemoEnabled: enabled, openaiApiKey: key, openaiModel: model });
-    updateSettingsStatus(key ? "Settings saved." : "Saved. Add a key before using OpenAI demo mode.", key ? "" : "warn");
-    settingsDirty = false;
-    updateSaveButtonState();
-    return;
-  }
-  // Student preferences auto-save the moment they change, so this re-writes the
-  // values currently on screen. Idempotent, but it is a real write rather than
-  // a message pretending one happened.
-  const data = await getSettings();
-  if (!hasSettingsAccess(token)) return;
-  await saveSettings({
-    explanationStyle: data.explanationStyle,
-    mathAnswerGate: data.mathAnswerGate,
-    studentVoice: data.studentVoice
-  });
-  updateSettingsStatus("Settings saved.", "");
-  settingsDirty = false;
-  updateSaveButtonState();
 }
 
 async function clearOpenAISettings() {
@@ -2459,6 +2394,7 @@ function renderPortalGate(mode, message) {
             : "Sign in with your account email. We'll send you a one-time code."}</p>
         ${inactive ? "" : codeStep ? `
         <label>Verification code<input type="text" id="kg-gate-code" inputmode="numeric" minlength="6" maxlength="6" pattern="[0-9]{6}" autocomplete="one-time-code" placeholder="6-digit code" required></label>
+        ${otpState.localCode ? '<p class="kg-gate-note">For local testing, use the newest <b>KiddieGPT extension sign-in code</b> in Docker logs.</p>' : ""}
         <button type="submit" class="kg-gate-primary">Verify code</button>
         <button type="button" class="kg-gate-link" id="kg-gate-resend" disabled>Resend code</button>
         <button type="button" class="kg-gate-link" id="kg-gate-changeemail">Use a different email</button>
@@ -2548,19 +2484,29 @@ function renderPortalGate(mode, message) {
     });
   }
   if (!inactive && form && codeStep) {
+    let resending = false;
     el.querySelector("#kg-gate-code")?.focus();
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
+      const submit = form.querySelector('button[type="submit"]');
+      if (submit.disabled || resending) return;
+      const state = otpState;
+      submit.disabled = true;
       status.textContent = "Checking…";
       try {
-        await verifyOtp(otpState.email, el.querySelector("#kg-gate-code").value);
+        await verifyOtp(state.email, el.querySelector("#kg-gate-code").value);
+      } catch (error) {
+        status.textContent = otpVerificationMessage(error, { reviewCode: Boolean(state.sentCode && isReviewEmail(state.email)) });
+        reportIssue("login_failed", "OTP verification failed (HTTP " + (error?.status || 0) + ")", { email: state.email });
+        return;
+      } finally {
+        submit.disabled = false;
+      }
+      try {
         await refreshEntitlement();
         renderPortalState();
-      } catch (error) {
-        status.textContent = isReviewEmail(otpState.email)
-          ? "That code didn't match. Use the test code shown above."
-          : "That code didn't match. Check your email for the 6-digit code.";
-        reportIssue("login_failed", "OTP verify failed for " + (otpState.email || ""), { email: otpState.email });
+      } catch {
+        status.textContent = "Code verified, but we couldn't finish signing in. Please try again.";
       }
     });
     // Resend is rate-limited by a visible countdown rather than a silent
@@ -2569,7 +2515,8 @@ function renderPortalGate(mode, message) {
     const resend = el.querySelector("#kg-gate-resend");
     startResendCountdown(resend);
     resend?.addEventListener("click", async () => {
-      if (resend.disabled) return;
+      if (resend.disabled || form.querySelector('button[type="submit"]').disabled) return;
+      resending = true;
       resend.disabled = true;
       resend.textContent = "Sending…";
       try {
@@ -2578,7 +2525,7 @@ function renderPortalGate(mode, message) {
       } catch (error) {
         status.textContent = friendlyError(error) || "Could not send another code.";
         startResendCountdown(resend);
-      }
+      } finally { resending = false; }
     });
     el.querySelector("#kg-gate-changeemail")?.addEventListener("click", () => {
       otpState = { step: "email", email: "", sentCode: "" };
@@ -4983,14 +4930,21 @@ function resetPinResetState() {
 }
 
 function pinResetHtml() {
-  const msg = pinResetState.msg ? `<small class="pin-msg">${escapeHtml(pinResetState.msg)}</small>` : "";
+  const msg = pinResetState.msg ? `<small class="pin-msg" role="alert">${escapeHtml(pinResetState.msg)}</small>` : "";
+  if (pinResetState.step === "sending" || pinResetState.step === "send-error") {
+    return `<div class="pin-reset">
+      ${msg || '<small role="status">Sending a code to your account email...</small>'}
+      ${pinResetState.step === "send-error" ? `<button class="reveal-link" type="button" data-pin-forgot="${pinResetState.where}">Try again</button>` : ""}
+      <button class="reveal-link" type="button" data-pin-reset-cancel>Cancel</button>
+    </div>`;
+  }
   if (pinResetState.step === "noemail") {
     return `<div class="pin-reset"><small class="pin-msg">Sign in with the account email first, then try Forgot PIN again.</small><button class="reveal-link" type="button" data-pin-reset-cancel>Close</button></div>`;
   }
   if (pinResetState.step === "code") {
     return `<div class="pin-reset">
-      <span class="pin-label">We emailed a code to <b>${escapeHtml(pinResetState.email)}</b></span>
-      <div class="pin-row"><input class="pin-input" id="pinResetCode" type="text" inputmode="numeric" maxlength="6" placeholder="Code" autocomplete="off"><button class="math-reveal-btn" type="button" data-pin-reset-verify>Verify</button></div>
+      <span class="pin-label">We sent a Parent Lock reset code to <b>${escapeHtml(pinResetState.email)}</b></span>
+      <div class="pin-row"><input class="pin-input" id="pinResetCode" type="text" inputmode="numeric" maxlength="6" placeholder="Code" aria-label="Email verification code" autocomplete="one-time-code"><button class="math-reveal-btn" type="button" data-pin-reset-verify>Verify</button></div>
       ${pinResetState.sentCode ? `<small class="pin-testcode">Testing mode — your code is <b>${escapeHtml(pinResetState.sentCode)}</b></small>` : ""}
       ${msg}
       <button class="reveal-link" type="button" data-pin-reset-cancel>Cancel</button>
@@ -4999,9 +4953,9 @@ function pinResetHtml() {
   if (pinResetState.step === "newpin") {
     return `<div class="pin-reset">
       <span class="pin-label">Code verified — set a new parent PIN</span>
-      <div class="pin-row"><input class="pin-input" id="pinResetNew" type="password" inputmode="numeric" maxlength="6" placeholder="New 4–6 digit PIN" autocomplete="off"><button class="math-reveal-btn" type="button" data-pin-reset-save>Save PIN</button></div>
+      <div class="pin-row"><input class="pin-input" id="pinResetNew" type="password" inputmode="numeric" maxlength="6" placeholder="New 4–6 digit PIN" aria-label="New Parent PIN" autocomplete="off"><button class="math-reveal-btn" type="button" data-pin-reset-save>Save PIN</button></div>
       ${msg}
-      <small class="pin-note">The old PIN keeps answers locked until you save this one.</small>
+      <button class="reveal-link" type="button" data-pin-reset-cancel>Cancel</button>
     </div>`;
   }
   return "";
@@ -5014,16 +4968,27 @@ function rerenderPinResetSurfaces() {
 }
 
 async function startPinReset(where) {
+  if (where === "settings" && (currentView !== "settings" || !hasSettingsAccess() || !portalSession?.childId)) return;
   const email = (portalSession?.email || "").trim();
   if (!email) {
     pinResetState = { step: "noemail", where, email: "", sentCode: "", msg: "" };
-    rerenderPinResetSurfaces();
+    if (where === "settings") openParentLockPrompt("recovery");
+    else rerenderPinResetSurfaces();
     return;
   }
   const owner = currentLearningOwner();
-  await requestOtp(email, true);
-  if (owner !== currentLearningOwner()) return;
-  pinResetState = { step: "code", where, email, msg: "" };
+  const state = pinResetState = { step: "sending", where, email, msg: "" };
+  if (where === "settings") openParentLockPrompt("recovery");
+  else rerenderPinResetSurfaces();
+  try {
+    await requestOtp(email, true);
+    if (state !== pinResetState || owner !== currentLearningOwner()) return;
+    state.step = "code";
+  } catch (error) {
+    if (state !== pinResetState || owner !== currentLearningOwner()) return;
+    state.step = "send-error";
+    state.msg = error.code === "otp_delivery_unavailable" ? "We couldn't send the code. Try again in a moment." : friendlyError(error);
+  }
   rerenderPinResetSurfaces();
   document.getElementById("pinResetCode")?.focus();
 }
@@ -5032,21 +4997,25 @@ async function verifyPinReset() {
   const code = document.getElementById("pinResetCode")?.value.trim() || "";
   if (!code) return;
   const state = pinResetState;
+  if (state.step !== "code" || state.pending) return;
+  state.pending = true;
   try {
     const result = await verifyOtp(state.email, code, true);
     if (state !== pinResetState) return;
     pinResetState.token = result.token;
     pinResetState.step = "newpin";
     pinResetState.msg = "";
-  } catch {
+  } catch (error) {
     if (state !== pinResetState) return;
-    pinResetState.msg = "That code didn't match. Check the newest email.";
-  }
+    pinResetState.msg = otpVerificationMessage(error, { recovery: true });
+  } finally { state.pending = false; }
   rerenderPinResetSurfaces();
   document.getElementById(pinResetState.step === "newpin" ? "pinResetNew" : "pinResetCode")?.focus();
 }
 
 async function completePinReset() {
+  const state = pinResetState;
+  if (state.step !== "newpin" || state.pending || !state.token) return;
   const pin = document.getElementById("pinResetNew")?.value.trim() || "";
   if (!/^\d{4,6}$/.test(pin)) {
     pinResetState.msg = "Use a 4 to 6 digit PIN.";
@@ -5054,20 +5023,30 @@ async function completePinReset() {
     document.getElementById("pinResetNew")?.focus();
     return;
   }
+  const childId = portalSession?.childId;
+  const setup = !portalSession?.parentLockConfigured;
+  state.pending = true;
   try {
-    if (!pinResetState.token) return;
-    await portalFetch("/api/parent/lock", { method: "POST", token: pinResetState.token, body: { action: portalSession?.parentLockConfigured ? "reset" : "setup", pin } });
-    if (portalSession) portalSession.parentLockConfigured = true;
+    await portalFetch("/api/parent/lock", { method: "POST", token: state.token, body: { action: setup ? "setup" : "reset", pin, childId } });
+    if (state !== pinResetState || !portalSession || portalSession.childId !== childId) return;
+    portalSession.parentLockConfigured = true;
+    if (setup) {
+      const child = portalSession.children?.find(item => item.id === childId);
+      if (child) child.answerLockEnabled = true;
+    }
     mathParentPinHash = "server";
-    await storageRemove(["mathParentPin"]);
+    void storageRemove(["mathParentPin"]);
   } catch (error) {
-    pinResetState.msg = friendlyError(error);
+    if (state !== pinResetState) return;
+    state.msg = friendlyError(error);
     rerenderPinResetSurfaces();
     return;
-  }
+  } finally { state.pending = false; }
   mathAnswersRevealed = false;
   mathPinPromptOpen = false;
   resetPinResetState();
+  if (state.where === "settings") closeParentLockSettings({ message: "Parent PIN saved. Parent Lock is locked.", focus: true });
+  renderChildSelect();
   rerenderPinResetSurfaces();
 }
 
@@ -7609,64 +7588,233 @@ async function runWritingCoach() {
   }
 }
 
-function renderParentPinArea() {
-  const area = document.getElementById("parentPinArea");
-  const note = document.getElementById("parentPinNote");
-  const gateToggle = document.getElementById("mathAnswerGateToggle");
-  const locked = Boolean(portalSession?.parentLockConfigured);
-  if (gateToggle) {
-    gateToggle.disabled = locked;
-    if (locked) gateToggle.checked = mathAnswerGate;
+let parentPinPrompt = null;
+let parentSettingsEdit = null;
+let parentSettingsTimer = 0;
+
+function isParentSettingsOwner({ token, childId }) {
+  return currentView === "settings" && hasSettingsAccess(token) && childId === portalSession?.childId;
+}
+
+function parentLockStatus(message) {
+  const status = document.getElementById("parentLockMessage");
+  if (status) {
+    status.textContent = message;
+    status.hidden = !message;
   }
-  if (!area) return;
-  if (pinResetState.where === "settings" && pinResetState.step !== "idle") {
-    area.innerHTML = pinResetHtml();
-    if (note) note.textContent = "Reset the parent PIN.";
+}
+
+function revokeParentSettingsGrant({ token, childId, grant }) {
+  if (grant) void portalFetch("/api/parent/lock", {
+    method: "POST", token, body: { action: "cancel-settings", childId, grant }
+  }).catch(() => {});
+}
+
+function closeParentLockSettings({ message = "", revoke = true, focus = false } = {}) {
+  const edit = parentSettingsEdit;
+  clearTimeout(parentSettingsTimer);
+  parentSettingsEdit = null;
+  parentPinPrompt = null;
+  if (pinResetState.where === "settings") resetPinResetState();
+  const dialog = document.getElementById("parentLockDialog");
+  if (dialog?.open) dialog.close();
+  document.getElementById("parentPinArea")?.replaceChildren();
+  if (revoke && edit) revokeParentSettingsGrant(edit);
+  renderParentLockSettings();
+  parentLockStatus(message);
+  if (focus) document.getElementById("parentLockOpen")?.focus();
+}
+
+function parentLockDraft() {
+  return {
+    answerLockEnabled: document.getElementById("mathAnswerGateToggle").checked,
+    permissions: Object.fromEntries(Array.from(document.querySelectorAll("[data-source-permission]"),
+      input => [input.dataset.sourcePermission, input.checked]))
+  };
+}
+
+function parentLockHasChanges(edit) {
+  const draft = parentLockDraft();
+  return draft.answerLockEnabled !== edit.answerLockEnabled ||
+    Object.keys(draft.permissions).some(key => draft.permissions[key] !== edit.permissions[key]);
+}
+
+function renderParentLockSettings() {
+  const rules = document.getElementById("parentLockRules");
+  if (!rules) return;
+  const edit = parentSettingsEdit;
+  if ((edit && !isParentSettingsOwner(edit)) || (parentPinPrompt && !isParentSettingsOwner(parentPinPrompt))) {
+    closeParentLockSettings();
     return;
   }
-  area.innerHTML = locked
-    ? `<label class="pin-label" for="parentPinInput">Parent Lock PIN</label><div class="pin-row"><input id="parentPinInput" type="password" inputmode="numeric" maxlength="6" placeholder="Enter PIN" autocomplete="off"><button id="parentPinRemove" type="button">${mathAnswerGate ? "Allow answers" : "Lock answers"}</button></div><button class="reveal-link pin-forgot" type="button" data-pin-forgot="settings">Forgot PIN?</button><small class="pin-msg" id="parentPinMsg" hidden></small>`
-    : `<label class="pin-setup-password">Parent account password<input id="parentLockPassword" type="password" autocomplete="current-password"></label><label class="pin-label" for="parentPinInput">Parent Lock PIN</label><div class="pin-row"><input id="parentPinInput" type="password" inputmode="numeric" maxlength="6" placeholder="4–6 digit PIN" autocomplete="off"><button id="parentPinSet" type="button">Set Parent Lock</button></div><button class="reveal-link pin-forgot" type="button" data-pin-forgot="settings">Verify by email instead</button><small class="pin-msg" id="parentPinMsg" hidden></small>`;
-  if (note) note.textContent = locked ? "One PIN protects answer reveals and source permissions." : "One-time setup: verify your parent account and choose one PIN for answers and source permissions.";
+  const ready = hasSettingsAccess() && Boolean(portalSession?.childId);
+  const configured = Boolean(portalSession?.parentLockConfigured);
+  const open = document.getElementById("parentLockOpen");
+  open.disabled = !ready;
+  open.hidden = Boolean(edit);
+  open.textContent = configured ? "Unlock to edit" : "Set up Parent Lock";
+  document.getElementById("parentLockState").textContent = edit ? "Unlocked" : configured ? "Locked" : "PIN not set";
+  document.getElementById("parentLockFooter").hidden = !edit;
+  document.getElementById("parentLockSave").disabled = !edit || edit.saving || !parentLockHasChanges(edit);
+  document.getElementById("parentLockCancel").disabled = Boolean(edit?.saving);
+  rules.disabled = !edit || edit.saving;
+  if (!edit) {
+    document.getElementById("mathAnswerGateToggle").checked = mathAnswerGate;
+    const permissions = studentSourcePermissions();
+    rules.querySelectorAll("[data-source-permission]").forEach(input => {
+      input.checked = permissions[input.dataset.sourcePermission] !== false;
+    });
+  }
+}
+
+function renderParentPinArea() {
+  renderParentLockSettings();
+  const prompt = parentPinPrompt;
+  const area = document.getElementById("parentPinArea");
+  if (!prompt || !area) return;
+  if (prompt.mode === "recovery") {
+    if (pinResetState.step === "idle") { closeParentLockSettings(); return; }
+    area.innerHTML = '<h3 id="parentLockDialogHeading">Parent Lock PIN</h3>' + pinResetHtml();
+    return;
+  }
+  const setup = prompt.mode === "setup";
+  const change = prompt.mode === "change";
+  const pinInput = 'type="password" inputmode="numeric" pattern="[0-9]{4,6}" minlength="4" maxlength="6" autocomplete="off" required';
+  area.innerHTML = `<form data-parent-pin-form>
+    <h3 id="parentLockDialogHeading">${setup ? "Set up Parent Lock" : change ? "Change Parent Lock PIN" : "Unlock Parent Lock"}</h3>
+    ${setup ? '<label for="parentLockPassword">Parent account password</label><input id="parentLockPassword" type="password" autocomplete="current-password" required>' : ""}
+    <label for="parentPinInput">${setup ? "Choose a 4–6 digit PIN" : change ? "Current PIN" : "Parent PIN"}</label>
+    <input id="parentPinInput" ${pinInput}>
+    ${change ? `<label for="parentPinNew">New PIN (4–6 digits)</label><input id="parentPinNew" ${pinInput}>
+      <label for="parentPinConfirm">Confirm new PIN</label><input id="parentPinConfirm" ${pinInput}>` : ""}
+    <p class="pin-msg" id="parentPinMsg" role="alert" hidden></p>
+    <div class="parent-lock-dialog-links">
+      ${!setup && !change ? '<button type="button" class="reveal-link" data-parent-pin-change>Change PIN</button>' : ""}
+      <button type="button" class="reveal-link" data-pin-forgot="settings">${setup ? "Verify by email instead" : "Forgot PIN?"}</button>
+    </div>
+    <div class="parent-lock-dialog-actions">
+      <button type="button" class="small-button" data-parent-pin-cancel>Cancel</button>
+      <button type="submit" class="small-button primary-action">${setup ? "Set PIN" : change ? "Save new PIN" : "Unlock"}</button>
+    </div>
+  </form>`;
+}
+
+function openParentLockPrompt(mode) {
+  if (currentView !== "settings" || !hasSettingsAccess() || !portalSession?.childId) return;
+  parentPinPrompt = { mode, token: portalToken, childId: portalSession.childId };
+  parentLockStatus("");
+  renderParentPinArea();
+  const dialog = document.getElementById("parentLockDialog");
+  if (!dialog.open && parentPinPrompt) dialog.showModal();
+  dialog.querySelector("input")?.focus();
 }
 
 async function handleParentPinAction(event) {
-  const token = portalToken;
-  if (!hasSettingsAccess(token)) return;
-  const setBtn = event.target.closest("#parentPinSet");
-  const removeBtn = event.target.closest("#parentPinRemove");
-  if (!setBtn && !removeBtn) return;
-  const input = document.getElementById("parentPinInput");
-  const msg = document.getElementById("parentPinMsg");
-  const pin = input?.value.trim() || "";
-  const showMsg = text => { if (msg) { msg.hidden = false; msg.textContent = text; } };
-  if (!/^\d{4,6}$/.test(pin)) { showMsg("Use a 4 to 6 digit PIN."); return; }
-  const button = setBtn || removeBtn;
+  const form = event.target.closest("[data-parent-pin-form]");
+  if (!form) return;
+  event.preventDefault();
+  const prompt = parentPinPrompt;
+  if (!prompt || !isParentSettingsOwner(prompt)) return;
+  const { token, childId, mode } = prompt;
+  const input = form.querySelector("#parentPinInput");
+  const password = form.querySelector("#parentLockPassword");
+  const button = form.querySelector('[type="submit"]');
+  const errorMessage = form.querySelector("#parentPinMsg");
   if (button.disabled) return;
+  const setup = mode === "setup";
+  const change = mode === "change";
+  const nextPin = form.querySelector("#parentPinNew");
+  const confirmPin = form.querySelector("#parentPinConfirm");
+  if (change && nextPin.value !== confirmPin.value) {
+    errorMessage.textContent = "The new PINs don't match.";
+    errorMessage.hidden = false;
+    confirmPin.focus();
+    return;
+  }
+  const body = { action: setup ? "setup" : change ? "change-pin" : "unlock-settings", childId, pin: input.value };
+  if (setup) body.parentPassword = password.value;
+  if (change) body.newPin = nextPin.value;
   button.disabled = true;
-  const password = document.getElementById("parentLockPassword");
-  const childId = portalSession?.childId;
+  errorMessage.hidden = true;
+  for (const field of [input, password, nextPin, confirmPin]) {
+    if (field) field.value = "";
+  }
   try {
-    await portalFetch("/api/parent/lock", { method: "POST", body: setBtn
-      ? { action: "setup", pin, childId, parentPassword: password?.value || "" }
-      : { action: "answer-lock", pin, childId, enabled: !mathAnswerGate } });
-    if (!hasSettingsAccess(token) || childId !== portalSession?.childId) return;
-    if (portalSession) portalSession.parentLockConfigured = true;
-    mathParentPinHash = "server";
-    if (setBtn) mathAnswerGate = true;
-    else {
-      mathAnswerGate = !mathAnswerGate;
-      const child = portalSession?.children?.find(c => c.id === portalSession.childId);
-      if (child) child.answerLockEnabled = mathAnswerGate;
+    const result = await portalFetch("/api/parent/lock", { method: "POST", token, body });
+    if (prompt !== parentPinPrompt || !isParentSettingsOwner(prompt)) {
+      revokeParentSettingsGrant({ token, childId, grant: result.grant });
+      return;
     }
-    await storageRemove(["mathParentPin"]);
+    if (change) {
+      mathAnswersRevealed = false;
+      mathPinPromptOpen = false;
+      closeParentLockSettings({ message: "PIN changed. Parent Lock is locked.", focus: true });
+      renderMathSolution();
+      return;
+    }
+    if (setup) {
+      portalSession.parentLockConfigured = true;
+      const child = portalSession.children?.find(item => item.id === childId);
+      if (child) child.answerLockEnabled = true;
+      void storageRemove(["mathParentPin"]);
+      closeParentLockSettings({ message: "Parent Lock is set.", focus: true });
+      renderChildSelect();
+      return;
+    }
+    if (!result.grant || !Number.isFinite(result.expiresInMs)) throw new Error("Parent Lock could not unlock. Try again.");
+    closeParentLockSettings();
+    parentSettingsEdit = { token, childId, ...result };
+    document.getElementById("mathAnswerGateToggle").checked = result.answerLockEnabled;
+    document.querySelectorAll("[data-source-permission]").forEach(field => {
+      field.checked = result.permissions[field.dataset.sourcePermission];
+    });
+    parentSettingsTimer = setTimeout(() => {
+      closeParentLockSettings({ message: "Parent Lock timed out. Unlock it to make changes.", focus: true });
+    }, result.expiresInMs);
+    renderParentLockSettings();
+    document.getElementById("mathAnswerGateToggle").focus();
+  } catch (error) {
+    if (prompt !== parentPinPrompt) return;
+    errorMessage.textContent = friendlyError(error);
+    errorMessage.hidden = false;
+    input.focus();
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function saveParentLockSettings(event) {
+  event.preventDefault();
+  const edit = parentSettingsEdit;
+  if (!edit || edit.saving || !isParentSettingsOwner(edit) || !parentLockHasChanges(edit)) return;
+  const { token, childId, grant } = edit;
+  const draft = parentLockDraft();
+  edit.saving = true;
+  parentLockStatus("");
+  renderParentLockSettings();
+  try {
+    const result = await portalFetch("/api/parent/lock", {
+      method: "POST", token, body: { action: "save-settings", childId, grant, enabled: draft.answerLockEnabled, permissions: draft.permissions }
+    });
+    if (edit !== parentSettingsEdit || !isParentSettingsOwner(edit)) return;
+    const child = portalSession.children.find(item => item.id === childId);
+    child.answerLockEnabled = result.answerLockEnabled;
+    child.sourcePermissions = result.permissions;
     mathAnswersRevealed = false;
     mathPinPromptOpen = false;
-    renderParentPinArea();
-    renderSourcePermissions();
+    closeParentLockSettings({ message: "Changes saved. Parent Lock is locked.", revoke: false, focus: true });
+    renderChildSelect();
     renderMathSolution();
-  } catch (error) { showMsg(friendlyError(error)); }
-  finally { if (input) input.value = ""; if (password) password.value = ""; button.disabled = false; }
+  } catch (error) {
+    if (edit !== parentSettingsEdit) return;
+    if ([403, 404, 409].includes(error.status)) {
+      closeParentLockSettings({ message: friendlyError(error), focus: true });
+    } else {
+      edit.saving = false;
+      renderParentLockSettings();
+      parentLockStatus(friendlyError(error));
+    }
+  }
 }
 
 // ---- Student selector: the children a parent set up on the portal ----
@@ -7679,9 +7827,9 @@ function renderChildSelect() {
   } else if (mathParentPinHash === "server") mathParentPinHash = "";
   if (previousPin !== mathParentPinHash || previousGate !== mathAnswerGate) {
     mathAnswersRevealed = false;
-    renderParentPinArea();
     renderMathSolution();
   }
+  renderParentLockSettings();
   renderSourcePermissions();
   const band = selectedStudentGradeBand();
   if (tutorGradeBand !== band) {
@@ -7715,6 +7863,7 @@ function renderChildSelect() {
 
 async function onChildSelectChange(event) {
   if (!hasSettingsAccess()) return;
+  closeParentLockSettings();
   const id = event.target.value;
   if (portalSession) portalSession.childId = id;
   const switched = switchLearningOwner();
@@ -7764,7 +7913,6 @@ async function renderVoiceSelect() {
 
 async function onVoiceSelectChange(event) {
   if (!hasSettingsAccess()) return;
-  markSettingsDirty();
   const voice = resolveVoice(event.target.value);
   await saveSettings({ studentVoice: voice });
   event.target.value = voice;
@@ -7835,22 +7983,33 @@ document.getElementById("studentGoals")?.addEventListener("click", async event =
 });
 
 function initSettingsTool() {
-  document.getElementById("saveSettingsButton")?.addEventListener("click", saveSettingsForm);
   document.getElementById("clearOpenAIButton")?.addEventListener("click", () => { if (hasSettingsAccess()) void clearOpenAISettings(); });
   document.getElementById("testOpenAIButton")?.addEventListener("click", () => { if (hasSettingsAccess()) void testOpenAIKey(); });
   document.getElementById("childSelect")?.addEventListener("change", onChildSelectChange);
   document.getElementById("studentVoiceSelect")?.addEventListener("change", onVoiceSelectChange);
   document.getElementById("signOutButton")?.addEventListener("click", handleAuthButton);
-  document.getElementById("mathAnswerGateToggle")?.addEventListener("change", event => {
-    if (!hasSettingsAccess()) return;
-    markSettingsDirty();
-    mathAnswerGate = event.target.checked;
-    mathAnswersRevealed = false;
-    saveSettings({ mathAnswerGate });
-    renderMathSolution();
+  const parentLockForm = document.getElementById("parentLockSettingsForm");
+  parentLockForm?.addEventListener("change", renderParentLockSettings);
+  parentLockForm?.addEventListener("submit", saveParentLockSettings);
+  document.getElementById("parentLockOpen")?.addEventListener("click", () => {
+    openParentLockPrompt(portalSession?.parentLockConfigured ? "unlock" : "setup");
   });
-  document.getElementById("parentPinArea")?.addEventListener("click", handleParentPinAction);
-  renderParentPinArea();
+  document.getElementById("parentLockCancel")?.addEventListener("click", () => closeParentLockSettings({ focus: true }));
+  const dialog = document.getElementById("parentLockDialog");
+  dialog?.addEventListener("submit", handleParentPinAction);
+  dialog?.addEventListener("click", event => {
+    if (parentPinPrompt?.mode === "unlock" && event.target.closest("[data-parent-pin-change]")) openParentLockPrompt("change");
+    if (event.target.closest("[data-parent-pin-cancel]")) closeParentLockSettings({ focus: true });
+  });
+  dialog?.addEventListener("close", () => {
+    if (!dialog.open && parentPinPrompt) closeParentLockSettings({ focus: true });
+  });
+  dialog?.addEventListener("keydown", event => {
+    if (event.key !== "Enter") return;
+    if (event.target.id === "pinResetCode") { event.preventDefault(); void verifyPinReset(); }
+    if (event.target.id === "pinResetNew") { event.preventDefault(); void completePinReset(); }
+  });
+  renderParentLockSettings();
   document.querySelectorAll("[data-settings-jump]").forEach(button => {
     button.addEventListener("click", () => {
       document.getElementById(button.dataset.settingsJump)?.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -8558,7 +8717,6 @@ document.addEventListener("click", event => {
 
   if (event.target.closest("#pdfBrowseButton")) event.preventDefault();
   if (event.target.closest("#pdfBuildButton")) event.preventDefault();
-  if (event.target.closest("#saveSettingsButton")) event.preventDefault();
   if (event.target.closest("#clearOpenAIButton")) event.preventDefault();
   if (event.target.closest("#testOpenAIButton")) event.preventDefault();
   if (event.target.closest("#clearGeneratedAudioButton")) event.preventDefault();
@@ -8690,9 +8848,7 @@ getSettings().then(data => {
   // Explanation is opt-in in Solution mode. Ignore the old inverted setting so
   // existing sessions start in the new, quieter default.
   mathShowExplanations = data.mathShowExplanations === true;
-  const gateToggle = document.getElementById("mathAnswerGateToggle");
-  if (gateToggle) gateToggle.checked = mathAnswerGate;
-  renderParentPinArea();
+  renderParentLockSettings();
   updateMathModeUi();
   renderMathSolution();
   loadSettingsForm();

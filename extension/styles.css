@@ -1101,6 +1101,43 @@ body{background:#f6f8f5}
     .settings-field input{height:40px;border:1px solid var(--line);border-radius:11px;background:#fff;color:#0b2d43;padding:0 12px;font:inherit;font-size:12px;font-weight:700}
     .settings-note{border-radius:12px;background:#f2f6ef;padding:11px;color:#60747d;font-size:11px;font-weight:800;line-height:1.4}
     .settings-page{display:grid;gap:10px}
+    .parent-lock-settings{border-radius:8px}
+    .parent-lock-head{display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding-bottom:12px;border-bottom:1px solid var(--line)}
+    .parent-lock-symbol{display:grid;place-items:center;width:34px;height:34px;flex:0 0 34px;border-radius:8px;background:var(--lime2);color:var(--green)}
+    .parent-lock-symbol svg{width:19px;height:19px}
+    .parent-lock-heading h3{font-size:16px}
+    .parent-lock-heading span,.parent-lock-answer small{display:block;color:#526773;font-size:12px}
+    #parentLockOpen{margin-left:auto}
+    .parent-lock-dialog-links{display:flex;align-items:center;flex-wrap:wrap;gap:6px 14px}
+    .parent-lock-dialog-links .reveal-link{font-size:12px}
+    #parentLockRules,.parent-lock-settings #sourcePermissionSettings{margin:0;padding:0;border:0;min-width:0}
+    .parent-lock-answer{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:13px 0;border-bottom:1px solid var(--line)}
+    .parent-lock-answer small{margin-top:2px}
+    .parent-lock-switch{position:relative;width:38px;height:22px;flex:0 0 38px}
+    .parent-lock-switch input{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0}
+    .parent-lock-switch span{display:block;height:100%;border-radius:12px;background:#bfcdc8;pointer-events:none}
+    .parent-lock-switch span::before{content:"";position:absolute;top:3px;left:3px;width:16px;height:16px;border-radius:50%;background:#fff}
+    .parent-lock-switch input:checked+span{background:var(--green)}
+    .parent-lock-switch input:checked+span::before{transform:translateX(16px)}
+    .parent-lock-switch input:focus-visible+span{outline:2px solid var(--green);outline-offset:3px}
+    .parent-lock-switch input:disabled+span{opacity:.65}
+    .parent-lock-settings #sourcePermissionSettings{margin-top:12px}
+    .parent-lock-settings #sourcePermissionSettings legend{padding:0;color:var(--ink);font-weight:700}
+    .parent-lock-settings .source-permission-checks{grid-template-columns:repeat(auto-fit,minmax(108px,1fr));gap:2px 12px}
+    .parent-lock-settings .source-permission-checks label{gap:8px;min-height:33px;color:var(--ink)}
+    .parent-lock-settings .source-permission-checks input{width:15px;height:15px;margin:0;accent-color:var(--green)}
+    .parent-lock-footer{display:flex;justify-content:flex-end;flex-wrap:wrap;gap:8px;margin-top:12px;padding-top:12px;border-top:1px solid var(--line)}
+    .parent-lock-message{margin:10px 0 0;color:var(--green);font-size:12px}
+    #parentLockDialog{width:min(360px,calc(100% - 28px));border:1px solid var(--line);border-radius:8px;padding:16px;background:#fff;color:var(--ink)}
+    #parentLockDialog::backdrop{background:rgba(11,45,67,.34)}
+    #parentPinArea form{display:grid;gap:8px}
+    #parentPinArea h3{margin:0 0 5px;font-size:16px}
+    #parentPinArea label{color:#405b63;font-size:12px;font-weight:700}
+    #parentPinArea input{width:100%;min-width:0;height:38px;padding:8px;border:1px solid #c8d5d0;border-radius:6px;background:#fff;color:var(--ink);font:inherit;font-size:16px}
+    #parentPinArea .pin-reset{display:grid;gap:8px;min-width:0}
+    #parentPinArea .pin-reset .reveal-link{justify-self:start}
+    #parentPinArea .pin-label{overflow-wrap:anywhere}
+    .parent-lock-dialog-actions{display:flex;justify-content:flex-end;align-items:center;flex-wrap:wrap;gap:8px;margin-top:6px}
     .settings-topbar{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;flex-wrap:wrap}
     .settings-child{display:grid;gap:4px;min-width:0;flex:1}
     .settings-child span{font-size:10px;font-weight:900;color:#7b8c98;text-transform:uppercase;letter-spacing:.06em}

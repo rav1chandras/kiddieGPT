@@ -3046,7 +3046,8 @@ app.use((req, res, next) => {
 app.use(express.json({ limit: AI_BODY_LIMIT_BYTES }));
 
 const authAttempts = new Map();
-const AUTH_WINDOW_MS = 10 * 60 * 1000;
+const AUTH_WINDOW_MINUTES = 5;
+const AUTH_WINDOW_MS = AUTH_WINDOW_MINUTES * 60 * 1000;
 app.use("/api/auth", (req, res, next) => {
   if (req.method !== "POST") return next();
   const now = Date.now();
@@ -3062,7 +3063,7 @@ app.use("/api/auth", (req, res, next) => {
     const entry = existing && existing.until > now ? existing : { hits: 0, until: now + AUTH_WINDOW_MS };
     if ((!existing && authAttempts.size >= 10000) || entry.hits >= limit) {
       res.setHeader("Retry-After", String(Math.ceil((entry.until - now) / 1000)));
-      return res.status(429).json({ error: "Too many attempts. Try again in a few minutes." });
+      return res.status(429).json({ error: `Too many attempts. Try again in ${AUTH_WINDOW_MINUTES} minutes.` });
     }
     entry.hits++;
     authAttempts.set(key, entry);
@@ -3181,6 +3182,12 @@ function emailDate(value) {
   if (!/^\d{4}-\d{2}-\d{2}/.test(text) || Number.isNaN(time)) return text;
   return new Date(time).toLocaleDateString("en-US", { year: "numeric", month: "long", day: "numeric", timeZone: "UTC" });
 }
+function signInCodeLabel(purpose) {
+  if (purpose === "student_login") return "Your KiddieGPT extension sign-in code";
+  if (purpose === "parent_lock") return "Your KiddieGPT Parent Lock reset code";
+  return "Your KiddieGPT sign-in code";
+}
+
 const EMAIL_SIGNOFF = "— The KiddieGPT Team";
 function emailAmount(cents, currency = "usd") {
   try { return new Intl.NumberFormat("en-US", { style: "currency", currency }).format(Number(cents) / 100); }
@@ -3218,8 +3225,16 @@ const EMAIL_TEMPLATES = [
     build: d => ({ chip: "Security", title: "Your sign-in email has changed", greeting: `Hi ${d.parentName},`, paragraphs: [`Your account's sign-in email was changed to <b>${escHtml(d.newEmail)}</b>.`, "This notice was sent to your previous email address. If you did not make this change, contact support immediately."] }) },
   { key: "verify_email", name: "Verify your email", stage: "Account & access", subject: () => "Verify your KiddieGPT email",
     build: (d) => ({ chip: "Verification", title: "One small step. A world of discovery.", greeting: `Hi ${d.parentName},`, paragraphs: ["Welcome to KiddieGPT. Confirm your email to finish creating your parent account."], code: d.code }) },
-  { key: "sign_in_code", name: "Sign-in code", stage: "Account & access", subject: () => "Your KiddieGPT sign-in code",
-    build: (d) => ({ chip: "Sign in", title: "Your sign-in code", greeting: `Hi ${d.parentName},`, paragraphs: ["Use this code to sign in. It expires shortly. If you didn't request it, you can ignore this email."], code: d.code }) },
+  { key: "sign_in_code", name: "Sign-in code", stage: "Account & access", subject: d => signInCodeLabel(d.purpose),
+    build: d => ({
+      chip: d.purpose === "parent_lock" ? "Parent Lock" : "Sign in",
+      title: signInCodeLabel(d.purpose), codeLabel: signInCodeLabel(d.purpose), greeting: `Hi ${d.parentName},`,
+      paragraphs: [d.purpose === "parent_lock"
+        ? "Use this code in Forgot PIN to reset your Parent Lock PIN. It won't sign you in."
+        : d.purpose === "student_login" ? "Enter this code in the KiddieGPT extension to sign in."
+        : "Use this code to sign in to the KiddieGPT parent portal.", "If you didn't request it, you can ignore this email."],
+      code: d.code
+    }) },
   { key: "welcome", name: "Welcome / you're all set", stage: "Account & access", subject: () => "You're all set on KiddieGPT",
     build: (d) => ({ chip: "You're in", title: "You're all set!", greeting: `Hi ${d.parentName},`, paragraphs: ["Welcome to KiddieGPT — your child's calm, safe learning copilot. Here's how to get started:"], steps: [{ title: "Add your child's profile", text: "Set their name and grade after confirming parental consent." }, { title: "Set learning goals", text: "Pick goals and rewards that motivate them." }, { title: "Get the Chrome extension", text: "Install it so your child can start learning." }], ctaText: "Open KiddieGPT", ctaUrl: emailBaseUrl() }) },
   { key: "password_reset", name: "Password reset code", stage: "Account & access", subject: () => "Reset your KiddieGPT password",
@@ -3372,7 +3387,7 @@ function renderTemplate(key, data) {
   opts.eyebrow = t.stage.toUpperCase();
   if (require("./email-delivery-policy").isPromotional(key)) opts.unsubscribeUrl = "{{{ pm:unsubscribe }}}";
   if (opts.code) {
-    opts.codeLabel = key === "sign_in_code" ? "Your sign-in code" : key === "password_reset" ? "Your password reset code" : "Your verification code";
+    opts.codeLabel ||= key === "password_reset" ? "Your password reset code" : "Your verification code";
     opts.codeExpiry = `Expires in ${process.env.EMAIL_OTP_TTL_MINUTES || 10} minutes`;
   }
   if (!opts.signoff && opts.stage !== "Operator" && t.stage !== "Operator") opts.signoff = EMAIL_SIGNOFF;
@@ -3891,11 +3906,11 @@ app.post(["/api/auth/otp/request", "/api/auth/student/otp/request", "/api/auth/p
     cleanupOtps(db);
     db.emailOtps = (db.emailOtps || []).filter((item) => !(item.email === email && item.purpose === purpose));
     db.emailOtps.unshift({ id: makeId("otp"), email, purpose, otpHash: hashOtp(email, otp), attempts: 0, expiresAt: otpExpiryIso(), createdAt: nowIso() });
-    audit(db, "auth.login_otp.request", { email }, email);
+    audit(db, "auth.login_otp.request", { email, purpose }, email);
   });
   let mode = "mock";
   try {
-    const tpl = renderTemplate("sign_in_code", { code: otp });
+    const tpl = renderTemplate("sign_in_code", { code: otp, purpose });
     const result = await sendEmail({ to: email, template: tpl.name, subject: tpl.subject, html: tpl.html, message: tpl.text });
     mode = result.mode || "mock";
   } catch (error) {
@@ -3917,10 +3932,12 @@ app.post(["/api/auth/otp/verify", "/api/auth/student/otp/verify", "/api/auth/par
   const result = mutateDb((db) => {
     cleanupOtps(db);
     const record = (db.emailOtps || []).find((item) => item.email === email && item.purpose === purpose && Number(item.attempts || 0) < 5);
-    if (!record) return { error: "Code expired. Request a new one." };
+    if (!record) return { error: "Code expired. Request a new one.", code: "otp_expired" };
     if (record.otpHash !== hashOtp(email, otp)) {
       record.attempts = Number(record.attempts || 0) + 1;
-      return { error: record.attempts >= 5 ? "Too many attempts. Request a new code." : "Incorrect code." };
+      return record.attempts >= 5
+        ? { error: "Too many attempts. Request a new code.", code: "otp_attempts_exhausted" }
+        : { error: "Incorrect code.", code: "otp_mismatch" };
     }
     let user = db.users.find((item) => item.email === email && item.role === "parent");
     if (!user) {
@@ -3940,8 +3957,8 @@ app.post(["/api/auth/otp/verify", "/api/auth/student/otp/verify", "/api/auth/par
   });
   if (result.locked) return parentLockedResponse(res);
   if (result.error) {
-    mutateDb((db) => monitor(db, "warning", "auth", "Login OTP verification failed", { email, reason: result.error }, email));
-    return res.status(400).json({ ok: false, error: result.error });
+    mutateDb((db) => monitor(db, "warning", "auth", "Login OTP verification failed", { email, purpose, reason: result.error }, email));
+    return res.status(400).json({ ok: false, error: result.error, ...(result.code ? { code: result.code } : {}) });
   }
   const role = purpose === "student_login" ? "student" : purpose === "parent_lock" ? "pin_recovery" : "parent";
   const token = createAuthSession(result.user, "email_otp_login", role);
@@ -4938,18 +4955,70 @@ function checkParentLockPin(user, pin) {
   return null;
 }
 
-app.post("/api/parent/lock", requireLockSession, requireParentalConsent, (req, res) => {
-  const { action, pin, parentPassword, childId, enabled, solutionToken } = req.body || {};
-  if (req.auth.role === "pin_recovery" && !["setup", "reset"].includes(action)) return res.sendStatus(403);
-  if (!["setup", "reset", "verify", "answer-lock"].includes(action) || !/^\d{4,6}$/.test(String(pin || ""))) {
+const PARENT_SETTINGS_TTL_MS = 3 * 60 * 1000;
+function parentSettingsProof(req, grant) {
+  return crypto.createHash("sha256").update(req.get("authorization")).update(".").update(grant).digest("hex");
+}
+
+function setParentLockPin(user, pin) {
+  user.parentLockPinHash = hashPassword(String(pin));
+  delete user.sourcePinHash;
+  delete user.parentSettingsEdit;
+  user.sourcePinGuard = { attempts: 0, until: 0 };
+}
+
+app.post("/api/parent/lock", requireLockSession, requireParentalConsent, async (req, res, next) => {
+  const { action, pin, newPin, parentPassword, childId, enabled, solutionToken, grant, permissions } = req.body || {};
+  const editing = ["unlock-settings", "save-settings", "cancel-settings"].includes(action);
+  if (req.auth.role === "pin_recovery" && !["setup", "reset"].includes(action)) {
+    return res.status(403).json({ error: "This session can only set or reset the Parent Lock PIN." });
+  }
+  if (!["setup", "reset", "verify", "answer-lock", "change-pin"].includes(action) && !editing) {
+    return res.status(400).json({ error: "Invalid Parent Lock action." });
+  }
+  if ((!editing || action === "unlock-settings") && !/^\d{4,6}$/.test(String(pin || ""))) {
     return res.status(400).json({ error: "Enter a 4–6 digit Parent Lock PIN." });
   }
-  const result = mutateDb(db => {
+  if (action === "change-pin" && (typeof newPin !== "string" || !/^\d{4,6}$/.test(newPin))) {
+    return res.status(400).json({ error: "Choose a new 4–6 digit PIN." });
+  }
+  if (editing && (typeof childId !== "string" || !childId)) return res.status(400).json({ error: "Select a student first." });
+  if (["save-settings", "cancel-settings"].includes(action) && (typeof grant !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(grant))) {
+    return res.status(409).json({ error: "Parent Lock is locked. Unlock it to make changes." });
+  }
+  if (action === "save-settings" && (typeof enabled !== "boolean" || !permissions || !SOURCE_KEYS.every(key => typeof permissions[key] === "boolean"))) {
+    return res.status(400).json({ error: "Choose the Math answer and allowed source settings." });
+  }
+  const result = await mutateLockedState(db => {
     const user = db.users.find(u => u.id === req.auth.sub && u.role === "parent");
     const family = parentFamilyForIdentity(db, req.auth);
     if (!user || !family) return { error: "Parent account not found.", status: 403 };
+    if (sessionRevokedForAuth(db, req.auth)) return { error: "Session expired. Please sign in again.", status: 401 };
+    if (family.accountLocked || parentalConsentStatus(family) !== "accepted") return { error: "Parent account access changed.", status: 403 };
+    if (editing) {
+      const child = ownedChild(family, childId);
+      if (!child) return { error: "Student not found.", status: 404 };
+      if (action === "unlock-settings") {
+        if (!parentLockHash(user)) return { error: "Set up Parent Lock first.", status: 409 };
+        const failure = checkParentLockPin(user, pin);
+        if (failure) return failure;
+        const issuedGrant = crypto.randomBytes(32).toString("base64url");
+        user.parentSettingsEdit = { digest: parentSettingsProof(req, issuedGrant), childId, expiresAt: Date.now() + PARENT_SETTINGS_TTL_MS };
+        return { ok: true, grant: issuedGrant, expiresInMs: PARENT_SETTINGS_TTL_MS, answerLockEnabled: child.answerLockEnabled !== false, permissions: sourcePermissions(child) };
+      }
+      const edit = user.parentSettingsEdit;
+      if (!edit || edit.childId !== childId || edit.expiresAt <= Date.now() || edit.digest !== parentSettingsProof(req, grant)) {
+        return { error: "Parent Lock is locked. Unlock it to make changes.", status: 409 };
+      }
+      delete user.parentSettingsEdit;
+      if (action === "cancel-settings") return { ok: true };
+      child.answerLockEnabled = enabled;
+      child.sourcePermissions = Object.fromEntries(SOURCE_KEYS.map(key => [key, permissions[key]]));
+      audit(db, "parent.lock.settings", { childId, enabled, permissions: child.sourcePermissions }, family.email);
+      return { ok: true, answerLockEnabled: child.answerLockEnabled, permissions: child.sourcePermissions };
+    }
     if (action === "setup" || action === "reset") {
-      if (action === "setup" && parentLockHash(user)) return { error: "Parent Lock is already set. Use Forgot PIN to change it.", status: 409 };
+      if (action === "setup" && parentLockHash(user)) return { error: "Parent Lock is already set. Use Change PIN or Forgot PIN.", status: 409 };
       const freshOtp = ["parent", "pin_recovery"].includes(req.auth.role) && req.auth.provider === "email_otp_login" && Number(req.auth.iat) > Number(user.pinRecoveryUsedAt || 0)
         && Date.now() - Number(req.auth.iat) < 5 * 60000;
       const passwordVerified = parentPassword && verifyPassword(String(parentPassword), user.passwordHash);
@@ -4958,9 +5027,7 @@ app.post("/api/parent/lock", requireLockSession, requireParentalConsent, (req, r
         const failure = checkParentLockPin(user, "");
         return failure?.status === 429 ? failure : { error: "Verify your parent password or a new email code first.", status: 403 };
       }
-      user.parentLockPinHash = hashPassword(String(pin));
-      delete user.sourcePinHash;
-      user.sourcePinGuard = { attempts: 0, until: 0 };
+      setParentLockPin(user, pin);
       if (freshOtp) user.pinRecoveryUsedAt = Number(req.auth.iat);
       if (action === "setup" && childId) {
         const child = ownedChild(family, childId);
@@ -4971,6 +5038,12 @@ app.post("/api/parent/lock", requireLockSession, requireParentalConsent, (req, r
     }
     const failure = checkParentLockPin(user, pin);
     if (failure) return failure;
+    if (action === "change-pin") {
+      if (newPin === String(pin)) return { error: "Choose a PIN different from your current PIN.", status: 400 };
+      setParentLockPin(user, newPin);
+      audit(db, "parent.lock.change_pin", {}, family.email);
+      return { ok: true, parentLockConfigured: true };
+    }
     if (action === "verify" && solutionToken) {
       const child = ownedChild(family, childId);
       if (!child) return { error: "Student not found.", status: 404 };
@@ -4984,19 +5057,21 @@ app.post("/api/parent/lock", requireLockSession, requireParentalConsent, (req, r
       const child = ownedChild(family, childId);
       if (!child || typeof enabled !== "boolean") return { error: "Select a student and answer-lock setting.", status: 400 };
       child.answerLockEnabled = enabled;
+      if (user.parentSettingsEdit?.childId === child.id) delete user.parentSettingsEdit;
       audit(db, "parent.lock.answers", { childId: child.id, enabled }, family.email);
     }
     return { ok: true };
-  });
+  }).catch(error => { next(error); return null; });
+  if (!result) return;
   return result.error ? res.status(result.status).json({ error: result.error }) : res.json(result);
 });
 
-app.put("/api/parent/source-permissions", requireLearningSession, requireParentalConsent, (req, res) => {
+app.put("/api/parent/source-permissions", requireLearningSession, requireParentalConsent, async (req, res, next) => {
   const { childId, permissions, pin, parentPassword } = req.body || {};
   if (!childId || !/^\d{4,6}$/.test(String(pin || "")) || !permissions || !SOURCE_KEYS.every(key => typeof permissions[key] === "boolean")) {
     return res.status(400).json({ error: "Use a 4–6 digit PIN and select the allowed sources." });
   }
-  const result = mutateDb(db => {
+  const result = await mutateLockedState(db => {
     const family = parentFamilyForIdentity(db, req.auth);
     const child = ownedChild(family, childId);
     if (!child) return { error: "Student not found.", status: 404 };
@@ -5016,9 +5091,11 @@ app.put("/api/parent/source-permissions", requireLearningSession, requireParenta
     if (!parentLockHash(user)) user.parentLockPinHash = hashPassword(String(pin));
     user.sourcePinGuard = { attempts: 0, until: 0 };
     child.sourcePermissions = Object.fromEntries(SOURCE_KEYS.map(key => [key, permissions[key]]));
+    if (user.parentSettingsEdit?.childId === child.id) delete user.parentSettingsEdit;
     audit(db, "parent.source_permissions.update", { childId: child.id, permissions: child.sourcePermissions }, family.email);
     return { ok: true, permissions: child.sourcePermissions };
-  });
+  }).catch(error => { next(error); return null; });
+  if (!result) return;
   return result.error ? res.status(result.status).json({ error: result.error }) : res.json(result);
 });
 
