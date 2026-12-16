@@ -7,8 +7,8 @@ code; if the code changes, re-check before resubmitting.
 `https://app.kiddiegpt.com/api/auth/config` in a clean browser, with the matching
 portal code deployed. Run the private reviewer sign-in and confirm a finished
 mission appears in Progress snapshot. Check production email delivery, billing,
-and AI configuration before uploading. Confirm OpenAI Zero Data Retention for
-under-13 personal data before offering the service to that age group.
+and AI configuration before submitting. Confirm OpenAI Zero Data Retention for
+under-13 personal data before submitting the current release.
 
 ---
 
@@ -122,13 +122,14 @@ stored; and how to request deletion.
 
 ## 5. Pre-submit checklist
 
-- [ ] Upload `extension/dist/kiddiegpt-<version>.zip` (built by `./build.sh`, never a
-      hand-zipped folder — that would include `local-settings.js` and point the build
-      at localhost).
-- [ ] Reviewer notes pasted (section 1).
-- [ ] Permission justifications pasted (section 3).
-- [ ] Data disclosures + all three certifications (section 4).
-- [ ] Privacy policy URL live and accurate.
-- [ ] Extension ID sent to the portal so `ALLOWED_EXTENSION_ORIGINS` is set.
-- [ ] Review account `parent.kiddiegpt@gmail.com` is active, entitled, and its
-      on-screen code path verified against production.
+**Status: 1.4.1 is a draft. Do not submit yet.** The tester release is still 1.3.0.
+
+- [x] Verify production portal DNS, HTTPS, and the extension's sign-in config endpoint.
+- [x] Verify reviewer email-code sign-in and live Study Mission generation for synthetic student S1. Confirmed mission reading and flashcard practice in Progress snapshot; quiz-score sync was not checked in production.
+- [x] Upload the 1.4.1 build for Store item `hafaaeagoldmbjaahgdjdklemgcogcam`. Build with `./build.sh` so dev-local settings and credentials are excluded.
+- [x] Save and recheck the draft disclosures for authentication information, user activity, and website content. The public privacy URL and permission justifications are already on the listing.
+- [x] Save the reviewer account credentials in the Store's private Test instructions. Do not put the password in this file.
+- [ ] Paste the reviewer test steps from section 1 into the private Additional instructions field. Verify that password sign-in works using the staged Store-ID build, and that the review account stays active through review. The original no-card trial expires December 22, 2026, at 9:26 PM ET.
+- [ ] Deploy the local portal handoff change for the Store extension ID. Verify sign-in handoff and access refresh with the correct ID in production.
+- [ ] Confirm [OpenAI Zero Data Retention](https://developers.openai.com/api/docs/guides/your-data#configuring-data-retention-controls) on the project used by the production API key and check the endpoints used by KiddieGPT. The dashboard showed only API call logging; neither its setting nor `store: false` proves ZDR. Ask [OpenAI Sales](https://openai.com/contact-sales/) about approval if the organization owner cannot see the separate retention control. Use synthetic data for testing while this is unconfirmed.
+- [ ] Submit for Chrome Web Store review only after the checks above are complete and submission is authorized.

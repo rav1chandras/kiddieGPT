@@ -30,9 +30,9 @@
   // ---- Extension sign-in hand-off -------------------------------------------
   // The extension keeps its own credential and cannot read this page's storage,
   // so a parent who signs in here was still asked to sign in there. This hands
-  // the token over on an explicit click. The id is fixed by the "key" in the
-  // extension manifest, so it is the same in development and production.
-  var KG_EXTENSION_ID = "bbgpdgnmolfnkahjbbkjfpfcplnhggkk";
+  // the token over on an explicit click. The manifest uses the Store item's
+  // public key, so the unpacked and Store builds have the same extension ID.
+  var KG_EXTENSION_ID = "hafaaeagoldmbjaahgdjdklemgcogcam";
 
   function extensionReachable() {
     // chrome.runtime is only injected on origins the extension lists in

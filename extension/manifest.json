@@ -35,7 +35,7 @@
   "side_panel": {
     "default_path": "sidepanel.html"
   },
-  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAohbS0Cd7uArN2/MzJK0lDO8wLq0Fz8/QDLN21kuUgkFf766C+NfgP9IvGSUZiv7yhCMf+/nSImTc/idlfaeFRRF0/Pzv8CBjapRy3qu47PURwYblGhkjLHz/PKXYmxTv9cL15y+PQ68oiiKrT5QKAbY88iR2MOFw2UryqpehvYe7XdK98IQ1t6twutlgDAPT2l2vNkNzf3nBKAQM1vzBLNg4RioqjFFT95i2bWbAvbhOdPTT57nGyR4PvYYx2AwzB3U3VWGSrXZIpQGHFeEdr3HUrn91Qr3N+pHBBcyb/ZEgcWkAPwC+hQwMtDgKb4yQUgEmxoCs9zrYr+gCYl7beQIDAQAB",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAjtj++kARw0/MB3ocr5B3AuGKbFts2Rj8HxNRAK6S88IHc2sK+D7iHk/yyxM3dw1EZW6dMzyZQx7epjbz4k5V8Q4y6TDSTlT2IyA/MUYDn/WnLrhT7LFMSfeSWQcPW5+jS99SQ+SEpQiJ74g3qCi1qWWrC3CaRDtzaTWimSSeq1E4EEkY8s6ou/grAhXLt4U3cU+PWSWwQsPRGSmSw5TLe7SKjdDhDEcv6SsRUn5vPRcE/dI+wl2WlzRojS3dzd95yaqk6VP1P8oCcqNJTCQLmnw8E1eJbKjdG/xju6czzgHN7Mn6rxICZMBX7mYP+jdxr6ycyxrfSnuKX7ojVqcH2wIDAQAB",
   "externally_connectable": {
     "matches": [
       "https://app.kiddiegpt.com/*"

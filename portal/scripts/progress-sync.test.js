@@ -1,5 +1,5 @@
 const assert = require("node:assert/strict");
-const { randomUUID } = require("node:crypto");
+const { createHash, randomUUID } = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -9,6 +9,14 @@ const vm = require("node:vm");
 const panel = fs.readFileSync(path.join(__dirname, "../../extension/sidepanel.js"), "utf8");
 const portal = fs.readFileSync(path.join(__dirname, "../webapp/webapp.js"), "utf8");
 const part = (source, from, to) => source.slice(source.indexOf(from), source.indexOf(to, source.indexOf(from)));
+
+test("the manifest and portal handoff target the existing Chrome Web Store item", () => {
+  const { key } = require("../../extension/manifest.json");
+  const id = createHash("sha256").update(Buffer.from(key, "base64")).digest("hex")
+    .slice(0, 32).replace(/[0-9a-f]/g, digit => String.fromCharCode(97 + parseInt(digit, 16)));
+  assert.equal(id, "hafaaeagoldmbjaahgdjdklemgcogcam");
+  assert.equal(portal.match(/\bvar KG_EXTENSION_ID = "([a-p]{32})";/)?.[1], id);
+});
 
 test("extension progress survives a lost upload and reaches the correct parent snapshot", async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kg-progress-"));
