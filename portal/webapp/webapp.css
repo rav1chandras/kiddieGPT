@@ -9354,6 +9354,10 @@ body.parent-mockup .parent-portal-live .account-setting-row { min-height: 58px; 
 body.parent-mockup .parent-portal-live .account-action-inline { display: grid; gap: 8px; padding: 9px 0 10px 37px; }
 body.parent-mockup .parent-portal-live .account-action-inline label { display: grid; gap: 4px; color: var(--mock-muted); font-size: 9px; font-weight: 600; }
 body.parent-mockup .parent-portal-live .get-ext-cta { display: inline-flex; align-items: center; gap: 9px; padding: 9px 11px; border-radius: 10px; background: var(--mock-green); color: #fff; text-decoration: none; }
+body.parent-mockup .parent-portal-live .get-ext-cta[hidden] { display: none; }
+body.parent-mockup .parent-portal-live button.get-ext-cta { cursor: pointer; font: inherit; text-align: left; }
+body.parent-mockup .parent-portal-live button.get-ext-cta:disabled { cursor: wait; }
+body.parent-mockup .parent-portal-live #connect-ext-note:empty { display: none; }
 body.parent-mockup .parent-portal-live .get-ext-cta > i:first-child { width: 16px; height: 16px; color: var(--mock-yellow); }
 body.parent-mockup .parent-portal-live .get-ext-cta span { display: grid; gap: 1px; }
 body.parent-mockup .parent-portal-live .get-ext-cta b { font-size: 10px; font-weight: 600; }

@@ -18,6 +18,62 @@ test("the manifest and portal handoff target the existing Chrome Web Store item"
   assert.equal(portal.match(/\bvar KG_EXTENSION_ID = "([a-p]{32})";/)?.[1], id);
 });
 
+test("the portal handoff waits for a Store-ID reply and an explicit click", async () => {
+  const target = "hafaaeagoldmbjaahgdjdklemgcogcam";
+  const elements = {
+    "connect-ext-cta": { hidden: true, addEventListener: (_, handler) => { click = handler; } },
+    "get-ext-cta": { hidden: false },
+    "connect-ext-note": { textContent: "" }
+  };
+  let click, ping, resolveRequest;
+  let currentToken = "synthetic-parent-session";
+  const calls = [];
+  const messages = [];
+  const box = {
+    KG_EXTENSION_ID: target,
+    document: { getElementById: id => elements[id] },
+    parentToken: () => currentToken,
+    fetch: (url, options) => {
+      calls.push({ url, options });
+      return new Promise(resolve => { resolveRequest = resolve; });
+    },
+    chrome: { runtime: { sendMessage(id, message, reply) {
+      messages.push({ id, type: message.type, token: message.token });
+      if (message.type === "KIDDIEGPT_PING") ping = reply;
+      else reply({ ok: true, active: true });
+    } } }
+  };
+  vm.createContext(box);
+  vm.runInContext(part(portal, "function extensionReachable()", "var allowedParentEmailDomains"), box);
+  box.initExtensionHandoff();
+  ping(undefined);
+  assert.equal(elements["connect-ext-cta"].hidden, true);
+  assert.equal(elements["get-ext-cta"].hidden, false);
+  ping({ ok: true, version: "1.4.1" });
+  assert.equal(elements["connect-ext-cta"].hidden, false);
+  assert.equal(elements["get-ext-cta"].hidden, true);
+  assert.equal(calls.length, 0);
+
+  const signingIn = click();
+  await click();
+  assert.equal(calls.length, 1, "a second click cannot mint another student session");
+  assert.equal(calls[0].url, "/api/auth/student-session");
+  assert.equal(calls[0].options.method, "POST");
+  assert.equal(calls[0].options.headers.Authorization, "Bearer synthetic-parent-session");
+  resolveRequest({ ok: true, json: async () => ({ token: "synthetic-student-session" }) });
+  await signingIn;
+  assert.deepEqual(messages[1], { id: target, type: "KIDDIEGPT_SIGN_IN", token: "synthetic-student-session" });
+  assert.match(elements["connect-ext-note"].textContent, /^Signed in\./);
+  assert.equal(elements["connect-ext-cta"].disabled, false);
+
+  const interrupted = click();
+  currentToken = "";
+  resolveRequest({ ok: true, json: async () => ({ token: "late-student-session" }) });
+  await interrupted;
+  assert.equal(messages.length, 2, "do not hand off a session after portal sign-out");
+  assert.match(elements["connect-ext-note"].textContent, /Could not sign in/);
+});
+
 test("extension progress survives a lost upload and reaches the correct parent snapshot", async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kg-progress-"));
   const dbPath = path.join(dir, "state.json");
@@ -324,6 +380,25 @@ test("extension progress survives a lost upload and reaches the correct parent s
         const progress = parentPage.locator(".progress-list:visible").first();
         await progress.getByText("Mission reading completed").waitFor();
         assert.match(await progress.innerText(), /learning actions/);
+        assert.equal(await parentPage.locator("#get-ext-cta").isVisible(), true);
+        assert.equal(await parentPage.locator("#connect-ext-cta").isVisible(), false);
+
+        const linkedPortal = await context.newPage();
+        try {
+          await linkedPortal.addInitScript(token => localStorage.setItem("kiddiegptParentToken", token), parent);
+          await linkedPortal.goto("https://app.kiddiegpt.com/");
+          const connect = linkedPortal.getByRole("button", { name: "Sign in to extension", exact: true });
+          await connect.waitFor();
+          assert.equal(await linkedPortal.locator("#get-ext-cta").isVisible(), false);
+          for (const width of [1350, 390]) {
+            await linkedPortal.setViewportSize({ width, height: 900 });
+            const bounds = await connect.boundingBox();
+            assert.ok(bounds && bounds.x >= 0 && bounds.x + bounds.width <= width, "the sign-in action fits the portal header");
+          }
+        } finally {
+          await linkedPortal.close();
+        }
+
         const updated = (await request("/api/account/progress", { token: parent })).children[0].progress.find(row => row.date === date).bucket;
         assert.equal(updated.cardsReviewed, 4, "turning the same flashcard twice adds only one review");
         assert.equal(updated.mathSolved, 6);

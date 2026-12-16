@@ -47,6 +47,9 @@
     });
     if (!response.ok) throw new Error("Could not start a student session");
     var data = await response.json();
+    if (parentToken() !== parentSession || typeof data.token !== "string" || !data.token) {
+      throw new Error("Could not start a student session");
+    }
     return new Promise(function (resolve, reject) {
       chrome.runtime.sendMessage(KG_EXTENSION_ID, { type: "KIDDIEGPT_SIGN_IN", token: data.token }, function (reply) {
         if (chrome.runtime.lastError || !reply || !reply.ok) reject(new Error("Could not reach the extension"));
@@ -60,21 +63,29 @@
     var install = document.getElementById("get-ext-cta");
     if (!connect || !extensionReachable()) return;
     // Only offer the swap once the extension actually answers a ping.
-    chrome.runtime.sendMessage(KG_EXTENSION_ID, { type: "KIDDIEGPT_PING" }, function () {
-      if (chrome.runtime.lastError) return;      // not installed
+    chrome.runtime.sendMessage(KG_EXTENSION_ID, { type: "KIDDIEGPT_PING" }, function (reply) {
+      if (chrome.runtime.lastError || !reply || !reply.ok) return;
       connect.hidden = false;
       if (install) install.hidden = true;
     });
-    connect.addEventListener("click", function () {
-      var token = localStorage.getItem(PARENT_TOKEN_KEY);
+    connect.addEventListener("click", async function () {
+      if (connect.disabled) return;
+      var token = parentToken();
       var note = document.getElementById("connect-ext-note");
-      if (!token) { if (note) note.textContent = "Sign in here first"; return; }
-      if (note) note.textContent = "Signing in…";
-      handoffStudentSession(token).then(function () {
-        if (note) note.textContent = "Signed in — open the side panel";
-      }).catch(function () {
-        if (note) note.textContent = "Could not connect the extension";
-      });
+      if (!token) {
+        if (note) note.textContent = "Sign in to the portal first.";
+        return;
+      }
+      connect.disabled = true;
+      if (note) note.textContent = "Signing in...";
+      try {
+        var result = await handoffStudentSession(token);
+        if (note) note.textContent = result.active ? "Signed in. Open KiddieGPT in Chrome." : "Signed in. Check your plan and consent.";
+      } catch (error) {
+        if (note) note.textContent = "Could not sign in. Try again.";
+      } finally {
+        connect.disabled = false;
+      }
     });
   }
 
