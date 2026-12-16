@@ -23,6 +23,31 @@ test("parent and admin routes preserve trials, rollback monthly access, enforce 
     const { token } = await call("/api/auth/verify-otp", { email: "billing@gmail.com", otp: code });
     const family = () => state().families.find(f => f.email === "billing@gmail.com");
     const adminLogin = await call("/api/auth/login", { email: "admin@gmail.com", password: "test-password", role: "admin" });
+    const reviewerEmail = "review-fixture@kiddiegpt.com";
+    await call("/api/auth/signup", { email: reviewerEmail, name: "Review fixture", password: "test-password", parentalConsent: true });
+    const reviewerCode = state().emailLogs.find(log => log.to === reviewerEmail).preview.match(/\b\d{6}\b/)[0];
+    const { token: reviewerToken } = await call("/api/auth/verify-otp", { email: reviewerEmail, otp: reviewerCode });
+    const trialGrant = await call("/api/admin/trials", { email: reviewerEmail, name: "Review fixture", days: 7 }, adminLogin.token);
+    await call("/api/parent/consent", { accepted: true }, reviewerToken);
+    const extensionRequest = { action: "extend_access", email: reviewerEmail, days: 30, reason: "Store review" };
+    const access = await call("/api/admin/billing-exception", extensionRequest, adminLogin.token);
+    assert.ok(Date.parse(access.overrideUntil) > Date.parse(trialGrant.trialEndsAt));
+    assert.equal(access.creditCents, 0);
+    const extraAccess = await call("/api/admin/billing-exception", { ...extensionRequest, days: 2 }, adminLogin.token);
+    assert.equal(Date.parse(extraAccess.overrideUntil) - Date.parse(access.overrideUntil), 2 * 86400000);
+    const reviewer = () => state().families.find(f => f.email === reviewerEmail);
+    assert.equal(reviewer().trialEndsAt, trialGrant.trialEndsAt, "original trial is unchanged");
+    edit(db => { db.families.find(f => f.email === reviewerEmail).trialEndsAt = new Date(Date.now() - 1000).toISOString(); });
+    await runLifecycleSweep("test");
+    const reviewerEntitlement = await fetch(`http://127.0.0.1:${server.address().port}/api/entitlements/me`, {
+      headers: { Authorization: "Bearer " + reviewerToken }
+    }).then(res => res.json());
+    assert.equal(reviewerEntitlement.childAccessAllowed, true);
+    assert.equal(reviewerEntitlement.reason, "override_active");
+    assert.equal(reviewerEntitlement.overrideUntil, extraAccess.overrideUntil);
+    assert.equal(reviewerEntitlement.trial.cardOnFile, false);
+    assert.equal(reviewerEntitlement.billingPortalAvailable, false);
+
     await call("/api/parent/consent", { accepted: true }, token);
     await call(`/api/admin/users/${family().id}/subscription-toggle`, { action: "start" }, adminLogin.token);
     const entitlementResponse = await fetch(`http://127.0.0.1:${server.address().port}/api/entitlements/me`, {

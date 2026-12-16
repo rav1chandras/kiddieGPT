@@ -8395,6 +8395,13 @@ app.post("/api/stripe/refund", requireAdmin, billingGuard, async (req, res) => {
   }
 });
 
+function addDaysIso(value, days) {
+  const now = Date.now();
+  const date = new Date(Math.max(Date.parse(value) || now, now));
+  date.setUTCDate(date.getUTCDate() + days);
+  return date.toISOString();
+}
+
 app.post("/api/admin/billing-exception", requireAdmin, billingGuard, async (req, res) => {
   const action = String(req.body?.action || "");
   const email = String(req.body?.email || req.body?.parentEmail || "").toLowerCase();
