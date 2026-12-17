@@ -31,7 +31,9 @@
 <article class="legal legal-v2">
   <span class="v2-label">Legal</span>
   <h1>Privacy Policy</h1>
-  <p class="meta">Version 2.2 · Effective August 10, 2026 · Last updated August 10, 2026</p>
+  <p class="meta">Proposed version 2.3 · Unpublished draft · Prepared December 17, 2026 · Effective date pending approval</p>
+  <p role="note"><strong>Draft only.</strong> This proposed revision is not in effect and does not reduce existing privacy rights or expand previously authorized processing. Operator contact details, retention schedules, provider arrangements, and parental-verification procedures require confirmation before publication.</p>
+  <p><strong>MARRS Group LLC</strong>, a United States limited liability company organized in <strong>[FORMATION STATE]</strong>, operates KiddieGPT and is responsible for the information practices described here. Its mailing address is <strong>[BUSINESS MAILING ADDRESS]</strong>.</p>
 
   <p>KiddieGPT is designed to collect as little information as reasonably necessary and keep information on the user's device when practical. This Policy explains what KiddieGPT collects and processes through the web app, browser extension, website, and related services (the "<strong>Service</strong>"), how that information is used, and the choices available to parents and users.</p>
 
@@ -51,9 +53,10 @@
     <li>learning-tool preferences, such as grade level, explanation style, math mode, and read-aloud settings;</li>
     <li>a rolling activity tally covering roughly the last seven days, including tool-use counts, stars, reading activity, and quiz results;</li>
     <li>the current math session and cached per-tool usage limits;</li>
-    <li>the parent PIN in hashed form (a one-way SHA-256 hash), never as readable PIN digits; and</li>
+    <li>cached study materials and generated audio, depending on the features used; and</li>
     <li>the sign-in token and account email used to keep the parent signed in.</li>
   </ul>
+  <p>Parent Lock verification is performed by our server using a salted password-based verifier (PBKDF2), rather than storing readable PIN digits. The presence of a parent PIN does not guarantee that all shared-device use is authorized. Parents should secure their devices and sign out of shared sessions. Downloaded audio and exported files remain wherever users save them and must be deleted separately.</p>
   <p>On-device information remains until it is cleared through the Service, removed through browser or device settings, or deleted when the extension is uninstalled, depending on the browser. Deleting an account does not necessarily clear local data on every device, and uninstalling does not automatically cancel a subscription or delete server-side account records.</p>
 
   <h2>3. Information processed through our systems</h2>
@@ -61,6 +64,7 @@
   <p>When a learning tool is used, KiddieGPT processes the prompt and any source material deliberately provided with it, such as active-page text, selected text, a pasted question, local file, screenshot, worksheet image, or phone scan. The content is routed through KiddieGPT's systems as needed and forwarded to an AI provider to generate a response. We may also process safety signals, tool type, grade setting, and technical metadata needed to apply safeguards, prevent abuse, and return the result. KiddieGPT does not keep request content as a permanent prompt archive unless a feature clearly says it will be saved.</p>
   <p>Read-aloud and Tutor features send text and voice-selection settings to generate synthetic audio. KiddieGPT does not need to record a child's voice or use the device microphone for these features. If a future feature records or uploads voice, video, or a child's image, we will give the parent a specific notice and obtain any additional consent required before collection.</p>
   <h3>3.2 Account, subscription &amp; usage data</h3>
+  <p>Submitted files and captures may unintentionally contain names, faces, school identifiers, addresses, or other personal information. Limit captures to the relevant schoolwork. Automated safety and personal-information checks can miss information; they are not a guarantee of anonymization. Phone-scan links are short-lived scoped credentials and should not be shared.</p>
   <p>When a parent creates an account, we collect the parent's name and email address, authentication and security records (such as a hashed password, a Google sign-in identifier, and email-verification status), billing identifiers from our payment processor, subscription or plan status, and sign-in and last-use timestamps. Each family may have up to three child profiles, which include the student name, grade level, reading level, and learning goals a parent enters, together with learning activity for that profile. Learning activity can include daily counts of tool use and per-lesson or per-quiz progress, which may contain quiz questions and the answers a child missed. Because a child's name is stored, we recommend using only a first name or nickname, not a full legal name.</p>
   <h3>3.3 Device, website &amp; log data</h3>
   <p>The extension uses a randomly generated installation ID to sync learning activity without counting repeated uploads twice. It is not used to track browsing history or for advertising.</p>
@@ -81,6 +85,7 @@
   <p>Because learning content is supplied by users, a prompt, file, screenshot, or scan could still contain personal information. Parents should teach children not to submit personal, confidential, or identifying information.</p>
 
   <h2>5. Children's privacy &amp; the parent's role</h2>
+  <p><strong>Draft implementation requirement:</strong> verifying access to an email inbox and accepting a checkbox are not, by themselves, a claim that the adult's parental identity has been verified. Before this draft is published, the operator must confirm and implement an appropriate verifiable-parental-consent method and direct notice for the actual collection and disclosures. A no-charge payment-method collection must not automatically be described as a completed qualifying parental-verification transaction.</p>
   <p>KiddieGPT is a family learning product designed for school-age children in grades K–12 (roughly ages 5–18), but the account must be created and managed by a parent or legal guardian. A parent chooses the grade setting, establishes parent controls, and permits the child's use of the Service.</p>
   <p>For a child under 13, we provide the parent or guardian with direct notice of the child information we intend to collect, how we will use it, and the providers to which it is disclosed as an integral part of the Service. We require the parent to complete parent setup, verify the parent account, and affirmatively consent before a child profile or child learning activity is enabled. Depending on the feature and applicable law, we may require an additional verification step reasonably designed to confirm that consent comes from the parent or guardian. We record the date, policy version, and scope of consent. Do not allow a child to create an account independently or submit personal information before that process is complete.</p>
   <ul>
@@ -107,6 +112,7 @@
   </ul>
 
   <h2>7. Service providers</h2>
+  <p>The limited license in our Terms does not permit additional uses beyond this Policy and valid consent. We will provide any legally required updated notice and consent before introducing a materially different provider disclosure or child-data use. Zero Data Retention approval and enablement have not yet been verified for the proposed KiddieGPT Production project; this draft does not represent that provider retention is zero or that <code>store: false</code> establishes Zero Data Retention.</p>
   <p>We use providers that process information for us to operate the Service:</p>
   <ul>
     <li><strong>OpenAI</strong> — to process submitted learning content (including active-page text, selected text, files, screenshots, and scans), generate text or synthetic speech, and run automated content moderation. We use business/API settings intended to prevent request content from being used to train provider models, subject to the provider's applicable service terms.</li>
@@ -123,6 +129,7 @@
   <p>Because we do not sell personal information or use it for cross-context behavioral advertising, the Service does not offer a sale/share opt-out. We do not currently respond differently to browser "Do Not Track" signals. Where legally required, we will honor recognized opt-out preference signals for processing to which such a signal applies.</p>
 
   <h2>9. Data retention</h2>
+  <p><strong>Draft retention schedule:</strong> before publication, validate the periods below against production deletion jobs and complete specific retention periods for child profiles, safety and security records, support messages, phone-scan results, consent evidence, and backups. Child personal information must not be retained indefinitely. A legal hold must be limited to the records, purposes, and duration justified by the applicable obligation; it is not blanket permission to preserve all child content.</p>
   <ul>
     <li><strong>On-device data</strong> is kept until you clear it or remove it through the browser, device, or extension.</li>
     <li><strong>AI request content</strong> is processed to return the result and is not kept by KiddieGPT as a permanent prompt archive unless a saving feature clearly says otherwise. Infrastructure and AI providers may retain limited copies for security or legal purposes under their applicable service terms.</li>
@@ -134,7 +141,7 @@
   <p>Retention periods are based on the feature's purpose, the amount and sensitivity of the information, security and fraud risks, backup cycles, and legal obligations. Backup copies may persist until overwritten in the ordinary backup cycle and are isolated from routine use. We keep personal information only as long as reasonably necessary for the specific purpose for which it was collected, then delete or de-identify it using reasonable measures designed to protect against unauthorized access or use.</p>
 
   <h2>10. Security</h2>
-  <p>We use reasonable administrative, technical, and organizational safeguards appropriate to the information we process. Measures may include encryption in transit, protected authentication records, access controls, narrowly scoped extension permissions, service monitoring, and data minimization. No online service is completely secure, so we cannot guarantee absolute security. We provide notices of qualifying data incidents as required by law.</p>
+  <p>We use reasonable administrative, technical, and organizational safeguards appropriate to the information we process. Measures may include encryption in transit, protected authentication records, access controls, service monitoring, and data minimization. The extension requests broad website-access permissions to support user-initiated page and capture features; permission to access a site is not a statement that all browsing activity is collected. No online service is completely secure, so we cannot guarantee absolute security. We provide notices of qualifying data incidents as required by law.</p>
 
   <h2>11. Your rights &amp; choices</h2>
   <h3>11.1 Access, correction &amp; deletion</h3>
@@ -151,11 +158,16 @@
   <p>Where a law requires a legal basis, we process information as necessary to provide the Service and perform our contract with the parent account holder; based on verifiable parental or other valid consent where required; to comply with legal obligations; and for legitimate interests such as securing, troubleshooting, and preventing misuse of the Service, provided those interests are not overridden by applicable rights. Consent may be withdrawn prospectively. We do not use solely automated decision-making to make legal or similarly significant decisions about a child.</p>
 
   <h2>14. Changes to this Policy</h2>
+  <p>A policy revision does not retroactively remove an existing privacy right or constitute consent to a new purpose. Where required, we will give direct notice and obtain new verifiable parental consent before implementing a material change to child-information practices.</p>
   <p>We may update this Policy as the Service or law changes. For material changes, we will provide reasonable advance notice through email, the app, or another appropriate method. If a change requires new parental consent, we will request it before applying the changed practice to a child's personal information.</p>
 
   <h2>15. Contact us</h2>
   <p>
-    Operator — KiddieGPT, United States<br />
+    Operator — <strong>MARRS Group LLC, doing business as KiddieGPT</strong>, United States<br />
+    Formation state — <strong>[FORMATION STATE]</strong><br />
+    Mailing address — <strong>[BUSINESS MAILING ADDRESS]</strong><br />
+    Operator telephone — <strong>[MONITORED CONTACT TELEPHONE]</strong><br />
+    Privacy and support email — <a href="mailto:support@kiddiegpt.com">support@kiddiegpt.com</a><br />
     Privacy questions &amp; data requests — <a href="contact.html?subject=Privacy%20request">contact us</a><br />
     General support — <a href="contact.html?subject=Support%20request">contact support</a><br />
     See also our <a href="terms.html">Terms of Service</a>.
