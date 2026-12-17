@@ -8229,6 +8229,7 @@ app.post("/api/dev/stripe/bootstrap-prices", requireAdmin, async (req, res) => {
       monitor(db, "info", "stripe", reusedProduct ? "Stripe prices reconciled (reused product)" : "Stripe test prices created", { productId: product.id, monthlyPriceId: monthly.id, yearlyPriceId: yearly.id }, req.auth?.email || "admin");
       return db.pricing;
     });
+    await flushPending();
     res.json({
       ok: true,
       mode: stripeMode(),
