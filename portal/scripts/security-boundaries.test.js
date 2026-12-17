@@ -82,6 +82,7 @@ test("private files, family writes, admin access, captures, and math solutions r
     assert.equal((await call("/api/families", "POST", { email: "other@gmail.com", subscriptionStatus: "active" })).status, 404);
     assert.equal((await call("/api/dev/test-email", "POST", { to: "test@gmail.com" })).status, 401);
     assert.equal((await call("/api/admin/state")).status, 401);
+    assert.equal((await call("/api/dev/status")).status, 401);
     const claims = Buffer.from(JSON.stringify({ role: "admin", sub: "missing-admin", email: "security-admin@gmail.com", exp: Date.now() + 10000 })).toString("base64url");
     for (const signingKey of [secret, "dev_kiddiegpt_change_me"]) {
       const signature = crypto.createHmac("sha256", signingKey).update(claims).digest("base64url");
@@ -154,6 +155,9 @@ test("private files, family writes, admin access, captures, and math solutions r
       role: "admin", email: "security-admin@gmail.com", password: "synthetic-admin-password"
     });
     const invalidModel = await json("/api/admin/ai-settings", "PUT", { ttsModel: "gpt-live-1.1" }, adminToken, 400);
+    assert.equal((await call("/api/dev/status", "GET", undefined, studentToken)).status, 401);
+    assert.equal((await call("/api/dev/status", "GET", undefined, token)).status, 401);
+    assert.equal((await call("/api/dev/status", "GET", undefined, adminToken)).status, 200);
     assert.equal(invalidModel.code, "unsupported_tts_model");
     const staleSettings = state();
     staleSettings.aiSettings.ttsModel = "gpt-live-1.1";

@@ -1037,6 +1037,8 @@ async function initPersistence() {
   );
   const { rows } = await pgPool.query("SELECT data FROM app_state WHERE id = 1");
   await pgPool.query("CREATE TABLE IF NOT EXISTS billing_operations (id TEXT PRIMARY KEY, data JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now())");
+  await pgPool.query("CREATE TABLE IF NOT EXISTS auth_rate_limits (bucket TEXT PRIMARY KEY, hits INTEGER NOT NULL, expires_at TIMESTAMPTZ NOT NULL)");
+  await pgPool.query("CREATE INDEX IF NOT EXISTS auth_rate_limits_expiry ON auth_rate_limits (expires_at)");
   await pgPool.query("CREATE TABLE IF NOT EXISTS email_deliveries (id TEXT PRIMARY KEY, payload JSONB NOT NULL, state TEXT NOT NULL DEFAULT 'pending', attempts INT NOT NULL DEFAULT 0, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), next_attempt TIMESTAMPTZ NOT NULL DEFAULT now(), lease_until TIMESTAMPTZ)");
   if (rows.length) {
     stateCache = rows[0].data;
@@ -3048,7 +3050,7 @@ app.use(express.json({ limit: AI_BODY_LIMIT_BYTES }));
 const authAttempts = new Map();
 const AUTH_WINDOW_MINUTES = 5;
 const AUTH_WINDOW_MS = AUTH_WINDOW_MINUTES * 60 * 1000;
-app.use("/api/auth", (req, res, next) => {
+app.use("/api/auth", async (req, res, next) => {
   if (req.method !== "POST") return next();
   const now = Date.now();
   if (authAttempts.size >= 10000) {
@@ -3058,6 +3060,23 @@ app.use("/api/auth", (req, res, next) => {
   const codeSend = ["/signup", "/resend-otp", "/otp/request", "/request-password-reset"].includes(req.path)
     || req.path.endsWith("/otp/request");
   const keys = [[`ip:${req.ip}`, 80], ...(email ? [[`account:${codeSend ? "code" : "auth"}:${email}`, codeSend ? 6 : 25]] : [])];
+  if (pgPool || production) {
+    try {
+      if (!pgPool) throw new Error("Shared authentication limiter requires Postgres");
+      const limiter = require("./auth-rate-limit");
+      const retry = await limiter.consume(pgPool, keys.map(([key, limit]) => [limiter.bucketKey(tokenSecret, key), limit]), AUTH_WINDOW_MS);
+      if (retry > 0) {
+        res.setHeader("Retry-After", String(Math.max(1, Math.ceil(retry / 1000))));
+        res.setHeader("Cache-Control", "no-store");
+        return res.status(429).json({ error: `Too many attempts. Try again in ${AUTH_WINDOW_MINUTES} minutes.` });
+      }
+      return next();
+    } catch (error) {
+      res.setHeader("Retry-After", "5");
+      res.setHeader("Cache-Control", "no-store");
+      return res.status(503).json({ error: "Sign-in is temporarily unavailable. Please try again shortly." });
+    }
+  }
   for (const [key, limit] of keys) {
     const existing = authAttempts.get(key);
     const entry = existing && existing.until > now ? existing : { hits: 0, until: now + AUTH_WINDOW_MS };
@@ -3463,7 +3482,7 @@ app.post("/api/admin/email-templates/:key/test", requireAdmin, async (req, res) 
   }
 });
 
-app.get("/api/dev/status", (req, res) => {
+app.get("/api/dev/status", requireAdmin, (req, res) => {
   const db = readDb();
   res.json({
     persistence: { mode: "json", path: dbPath, families: db.families.length },
