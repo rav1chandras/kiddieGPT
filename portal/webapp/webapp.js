@@ -1308,6 +1308,11 @@
     }
 
     function showParentIdentity(name, email) {
+      var sidebarEmail = document.getElementById("parent-sidebar-email");
+      if (sidebarEmail) {
+        sidebarEmail.textContent = email || "";
+        sidebarEmail.hidden = !email;
+      }
       var parentName = String(name || "").trim() || "Parent";
       if (form.elements.parentName) form.elements.parentName.value = parentName;
       if (form.elements.email && email) form.elements.email.value = email;
@@ -1772,6 +1777,8 @@
       if (parentLogout) {
         parentLogout.addEventListener("click", function () {
           localStorage.removeItem(PARENT_TOKEN_KEY);
+          var sidebarEmail = document.getElementById("parent-sidebar-email");
+          if (sidebarEmail) { sidebarEmail.textContent = ""; sidebarEmail.hidden = true; }
           resetSubscriptionPanel();
           setParentAuthMode("login");
           showParentGate("Signed out.");
@@ -8947,8 +8954,12 @@
           await loadBackendState();
           renderAdmin();
           writeDevOutput("Stripe test prices created", payload);
+          var repairStatus = document.getElementById("stripe-price-repair-status");
+          if (repairStatus) repairStatus.textContent = "Test prices reconciled. Retry checkout.";
         } catch (error) {
           writeDevOutput("Stripe price setup failed", error);
+          var repairStatus = document.getElementById("stripe-price-repair-status");
+          if (repairStatus) repairStatus.textContent = error.error || error.message || "Unable to reconcile prices.";
         } finally {
           bootstrapStripePrices.disabled = false;
         }

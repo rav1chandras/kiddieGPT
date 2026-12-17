@@ -8177,6 +8177,7 @@ app.post("/api/admin/ask", requireAdmin, async (req, res) => {
 });
 
 app.post("/api/dev/stripe/bootstrap-prices", requireAdmin, async (req, res) => {
+  if (stripeMode() !== "test") return res.status(409).json({ error: "Price reconciliation is available only in Stripe test mode." });
   if (!process.env.STRIPE_SECRET_KEY) {
     return res.status(400).json({ error: "Stripe secret key is not configured." });
   }
