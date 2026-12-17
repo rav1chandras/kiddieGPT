@@ -36,3 +36,4 @@ extension/dist/
 .vercel
 .env*
 portal/env.vercel-import.local
+**/kiddiegpt-vercel-env.txt
