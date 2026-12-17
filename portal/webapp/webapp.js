@@ -4688,6 +4688,22 @@
     var exceptionActionState = document.getElementById("exception-action-state");
     var seedButton = document.getElementById("seed-data");
     var pricingForm = document.getElementById("pricing-form");
+    var reconcilePlanPrices = document.getElementById("reconcile-plan-prices");
+    if (reconcilePlanPrices) reconcilePlanPrices.addEventListener("click", async function () {
+      var status = document.getElementById("stripe-price-repair-status");
+      reconcilePlanPrices.disabled = true;
+      status.textContent = "Reconciling test prices...";
+      try {
+        var payload = await fetchJson("/api/dev/stripe/bootstrap-prices", {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: "{}"
+        });
+        pricingCache = payload.pricing;
+        syncPricingForm();
+        status.textContent = "Test prices reconciled. Retry checkout.";
+      } catch (error) {
+        status.textContent = error.error || error.message || "Unable to reconcile prices.";
+      } finally { reconcilePlanPrices.disabled = false; }
+    });
     // False until syncPricingForm() has loaded live values into the inputs.
     var pricingFormSynced = false;
     // The controls panel is also the settings form. Keep the JS reference on
