@@ -7,7 +7,7 @@ const nodemailer = require("nodemailer");
 const { SOURCE_KEYS, sourcePermissions, sourceRequestAllowed } = require("./source-permissions");
 const { learningOperation, projectResponse } = require("./learning-operations");
 const { solutionCipher, publicMathProblem } = require("./math-solution-lock");
-const { createCheckoutSession } = require("./checkout-session");
+const { createCheckoutSession, checkoutReturnUrl } = require("./checkout-session");
 const billingPolicy = require("./billing-policy");
 const { acquireBillingLock } = require("./billing-lock");
 const { trackWrite, flushRequestWrites } = require("./response-persistence");
@@ -6990,7 +6990,15 @@ app.get("/api/entitlements/me", async (req, res) => {
 
 app.post("/api/stripe/create-checkout-session", requireParent, billingGuard, async (req, res) => {
   if (production && !process.env.STRIPE_SECRET_KEY) return res.status(503).json({ error: "Stripe is not configured." });
-  const { planName, promoCode, familyId, successUrl, cancelUrl } = req.body || {};
+  const { planName, promoCode, familyId } = req.body || {};
+  const checkoutOrigin = production ? "https://app.kiddiegpt.com" : `${req.protocol}://${req.get("host")}`;
+  let successUrl, cancelUrl;
+  try {
+    successUrl = checkoutReturnUrl(req.body?.successUrl, checkoutOrigin, "/index.html?stripe=success&session_id={CHECKOUT_SESSION_ID}");
+    cancelUrl = checkoutReturnUrl(req.body?.cancelUrl, checkoutOrigin, "/index.html?stripe=cancelled");
+  } catch {
+    return res.status(400).json({ error: "Checkout must return to the KiddieGPT portal." });
+  }
   const parentEmail = normalizeEmail(req.auth?.email || req.body?.parentEmail || req.body?.email || "");
   if (parentEmail && !isAllowedParentEmail(parentEmail)) {
     return res.status(400).json({ error: parentEmailError(parentEmail) });

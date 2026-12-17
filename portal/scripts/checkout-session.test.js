@@ -1,6 +1,17 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { createCheckoutSession } = require('../lib/checkout-session');
+const { checkoutReturnUrl } = require('../lib/checkout-session');
+
+test('checkout redirects reject external origins, credentials, protocols and malformed values', () => {
+  const origin = 'https://app.kiddiegpt.com';
+  const fallback = '/index.html?session_id={CHECKOUT_SESSION_ID}';
+  assert.equal(checkoutReturnUrl(undefined, origin, fallback), origin + fallback);
+  assert.equal(checkoutReturnUrl(origin + fallback, origin, fallback), origin + fallback);
+  for (const value of ['https://evil.example/', 'https://app.kiddiegpt.com.evil.example/', 'https://evil.example@app.kiddiegpt.com/', 'http://app.kiddiegpt.com/', '//evil.example', 'javascript:alert(1)', {}, []]) {
+    assert.throws(() => checkoutReturnUrl(value, origin, fallback));
+  }
+});
 
 test('missing customer retries checkout using parent email and preserves pricing', async () => {
   const payload = { customer: 'cus_deleted', metadata: { parentEmail: 'parent@example.com' }, line_items: [{ price: 'price_monthly' }], discounts: [{ coupon: 'promo' }] };

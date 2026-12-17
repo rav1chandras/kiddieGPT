@@ -13,4 +13,14 @@ async function createCheckoutSession(stripe, payload, onMissingCustomer, options
   }
 }
 
-module.exports = { createCheckoutSession };
+function checkoutReturnUrl(value, origin, fallback) {
+  if (value === undefined || value === null || value === "") return origin + fallback;
+  if (typeof value !== "string") throw new Error("Invalid checkout return URL.");
+  const url = new URL(value);
+  if (url.origin !== origin || url.username || url.password || !["http:", "https:"].includes(url.protocol)) {
+    throw new Error("Invalid checkout return URL.");
+  }
+  return value;
+}
+
+module.exports = { createCheckoutSession, checkoutReturnUrl };

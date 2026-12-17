@@ -158,6 +158,10 @@ test("private files, family writes, admin access, captures, and math solutions r
     assert.equal((await call("/api/dev/status", "GET", undefined, studentToken)).status, 401);
     assert.equal((await call("/api/dev/status", "GET", undefined, token)).status, 401);
     assert.equal((await call("/api/dev/status", "GET", undefined, adminToken)).status, 200);
+    for (const destination of ["https://phishing.example/", "javascript:alert(1)"]) {
+      await json("/api/stripe/create-checkout-session", "POST", { planName: "Family Monthly", successUrl: destination }, token, 400);
+      await json("/api/stripe/create-checkout-session", "POST", { planName: "Family Monthly", cancelUrl: destination }, token, 400);
+    }
     assert.equal(invalidModel.code, "unsupported_tts_model");
     const staleSettings = state();
     staleSettings.aiSettings.ttsModel = "gpt-live-1.1";
