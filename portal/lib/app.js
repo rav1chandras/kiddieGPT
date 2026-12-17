@@ -7101,6 +7101,16 @@ app.post("/api/stripe/create-checkout-session", requireParent, billingGuard, asy
   try {
     const stripe = stripeClient();
     let checkoutOperation = checkoutFamily?.pendingCheckout || null;
+    const previousPrice = checkoutOperation?.payload?.line_items?.[0]?.price;
+    if (checkoutOperation && !checkoutOperation.sessionId && previousPrice && previousPrice !== effectivePriceId) {
+      try { await stripe.prices.retrieve(previousPrice); }
+      catch (error) {
+        if (!checkoutPriceMissing(error)) throw error;
+        // A missing price cannot have created a session; use a new idempotency key
+        // rather than replaying the permanently invalid stored request.
+        checkoutOperation = null;
+      }
+    }
     if (checkoutOperation?.sessionId) {
       const previous = await stripe.checkout.sessions.retrieve(checkoutOperation.sessionId);
       if (previous.status === "complete") return res.status(409).json({ error: "Your checkout completed. Refresh your subscription before making another purchase." });
