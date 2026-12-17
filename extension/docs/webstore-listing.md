@@ -124,7 +124,7 @@ stored; and how to request deletion.
 
 - [x] Deploy checkout redirect validation (commit `9eedd24`) and verify in production as `test1@kiddiegpt.com`. External success and cancellation URLs, HTTP downgrade, JavaScript URLs, and lookalike domains each returned 400 with the expected rejection. Entitlements were unchanged before and after; no checkout was created. Reviewer access was not modified.
 
-**Status: 1.4.1 was submitted for review on December 16, 2026, with automatic publishing off.** The tester release is still 1.3.0. Do not publish publicly until the release checks are complete.
+**Status: 1.4.1 is published, as confirmed by the owner on December 17, 2026.** It was submitted for review on December 16 with automatic publishing off. Publication does not establish completion of the unchecked items below; ZDR approval and enablement remain pending. The legal policy drafts remain separate and unpublished.
 
 - [x] Verify production portal DNS, HTTPS, and the extension's sign-in config endpoint.
 - [x] Verify reviewer email-code sign-in and live Study Mission generation for synthetic student S1. Confirmed mission reading and flashcard practice in Progress snapshot; quiz-score sync was not checked in production.
@@ -147,4 +147,4 @@ stored; and how to request deletion.
 - [x] Create the dedicated [KiddieGPT Production OpenAI project](https://platform.openai.com/settings/proj_63GcpWq6wSqhTuLmZaS8PJKN) and request ZDR approval. The organization owner confirmed successful submission through OpenAI Sales. No production API key was switched.
 - [ ] Confirm [OpenAI Zero Data Retention](https://developers.openai.com/api/docs/guides/your-data#configuring-data-retention-controls) approval and enablement on the new project, and verify coverage for the endpoints KiddieGPT uses before switching the production API key. The dashboard showed only API call logging; neither its setting nor `store: false` proves ZDR. Use synthetic data for testing while this is unconfirmed.
 - [x] Submit 1.4.1 for Chrome Web Store review with automatic publishing off. The Developer Dashboard confirmed receipt.
-- [ ] Publish manually only after review approval, completion of the public release checks above, and explicit authorization.
+- [x] Publish 1.4.1 to the Chrome Web Store. The owner confirmed publication on December 17, 2026; this status is owner-reported, not independently rechecked in the Developer Dashboard. Outstanding checks, including ZDR, remain open.
