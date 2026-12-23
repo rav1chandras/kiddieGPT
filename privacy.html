@@ -31,14 +31,14 @@
 <article class="legal legal-v2">
   <span class="v2-label">Legal</span>
   <h1>Privacy Policy</h1>
-  <p class="meta">Version 2.2 · Effective August 10, 2026 · Last updated August 10, 2026</p>
+  <p class="meta">Version 2.3 · Last revised December 22, 2026</p>
 
-  <p>KiddieGPT is designed to collect as little information as reasonably necessary and keep information on the user's device when practical. This Policy explains what KiddieGPT collects and processes through the web app, browser extension, website, and related services (the "<strong>Service</strong>"), how that information is used, and the choices available to parents and users.</p>
+  <p><strong>MARRS GROUP LLC</strong> operates KiddieGPT. This Policy explains what we collect and process through the web app, browser extension, website, and related services (the "<strong>Service</strong>"), how we use that information, and the choices available to parents and users.</p>
 
   <h2>1. A quick summary</h2>
   <ul>
     <li>Many learning-tool settings and a short recent-activity tally are stored locally on your device; some activity is also saved to your KiddieGPT account so a parent can see progress.</li>
-    <li>When a learning tool is used, the prompt and any page text, file, screenshot, or image deliberately submitted with it must be sent to our systems and our AI provider (OpenAI) to generate a response.</li>
+    <li>When you ask a learning tool for help, the content it needs may be sent to KiddieGPT and an AI provider. See <a href="#extension-data">what the Chrome extension accesses and sends</a>.</li>
     <li>We do not show targeted ads, sell personal information, or build advertising profiles of children.</li>
     <li>We do not use a child's prompts or AI responses to train our own AI models.</li>
     <li>A parent or legal guardian must create and manage the account for a child.</li>
@@ -50,16 +50,22 @@
   <ul>
     <li>learning-tool preferences, such as grade level, explanation style, math mode, and read-aloud settings;</li>
     <li>a rolling activity tally covering roughly the last seven days, including tool-use counts, stars, reading activity, and quiz results;</li>
-    <li>the current math session and cached per-tool usage limits;</li>
+    <li>the current math session, cached usage limits, and cached Tutor transcripts and generated audio;</li>
     <li>the parent PIN in hashed form (a one-way SHA-256 hash), never as readable PIN digits; and</li>
     <li>the sign-in token and account email used to keep the parent signed in.</li>
   </ul>
   <p>On-device information remains until it is cleared through the Service, removed through browser or device settings, or deleted when the extension is uninstalled, depending on the browser. Deleting an account does not necessarily clear local data on every device, and uninstalling does not automatically cancel a subscription or delete server-side account records.</p>
 
   <h2>3. Information processed through our systems</h2>
-  <h3>3.1 AI requests and learning content</h3>
-  <p>When a learning tool is used, KiddieGPT processes the prompt and any source material deliberately provided with it, such as active-page text, selected text, a pasted question, local file, screenshot, worksheet image, or phone scan. The content is routed through KiddieGPT's systems as needed and forwarded to an AI provider to generate a response. We may also process safety signals, tool type, grade setting, and technical metadata needed to apply safeguards, prevent abuse, and return the result. KiddieGPT does not keep request content as a permanent prompt archive unless a feature clearly says it will be saved.</p>
-  <p>Read-aloud and Tutor features send text and voice-selection settings to generate synthetic audio. KiddieGPT does not need to record a child's voice or use the device microphone for these features. If a future feature records or uploads voice, video, or a child's image, we will give the parent a specific notice and obtain any additional consent required before collection.</p>
+  <h3 id="extension-data">3.1 What the Chrome extension accesses and sends</h3>
+  <ul>
+    <li><strong>Web pages and selections.</strong> The extension can look at the active tab's address, title, and selected text to identify the source and preview a selection. When you run a page-based learning tool, it can read the active page or selected passage. A request can include the title and address as well as the text. The extension does not collect a history of pages you visit.</li>
+    <li><strong>Files and screenshots.</strong> When you choose a document or image, a learning tool can process the file or text extracted from it. When you use a capture tool, Chrome captures the visible tab on your device so the extension can crop the region you select for the learning request.</li>
+    <li><strong>Phone scans.</strong> If you open the QR capture link on your phone and submit a photo, it is sent to KiddieGPT and processed by an AI provider to read the problem. A temporary capture session passes the result back to the extension.</li>
+    <li><strong>AI processing and audio.</strong> KiddieGPT sends the question and source material needed for generation and safety checks, along with relevant settings such as grade level. Tutor and Read Aloud send text and voice settings to generate synthetic speech. These features do not record a child's voice.</li>
+    <li><strong>Progress and diagnostics.</strong> The extension syncs activity to the parent account, including tool-use counts, reading and lesson activity, quiz scores, and missed questions and answers. It also reports technical issues and performance data, which can include the extension version, browser details, error information, and the parent account email when available.</li>
+  </ul>
+  <p>Use the extension's data-clearing controls to remove local learning data. This does not delete progress already synced to the parent account. See <a href="#parental-privacy">children's privacy and parent requests</a> for account data.</p>
   <h3>3.2 Account, subscription &amp; usage data</h3>
   <p>When a parent creates an account, we collect the parent's name and email address, authentication and security records (such as a hashed password, a Google sign-in identifier, and email-verification status), billing identifiers from our payment processor, subscription or plan status, and sign-in and last-use timestamps. Each family may have up to three child profiles, which include the student name, grade level, reading level, and learning goals a parent enters, together with learning activity for that profile. Learning activity can include daily counts of tool use and per-lesson or per-quiz progress, which may contain quiz questions and the answers a child missed. Because a child's name is stored, we recommend using only a first name or nickname, not a full legal name.</p>
   <h3>3.3 Device, website &amp; log data</h3>
@@ -80,14 +86,14 @@
   </ul>
   <p>Because learning content is supplied by users, a prompt, file, screenshot, or scan could still contain personal information. Parents should teach children not to submit personal, confidential, or identifying information.</p>
 
-  <h2>5. Children's privacy &amp; the parent's role</h2>
+  <h2 id="parental-privacy">5. Children's privacy &amp; the parent's role</h2>
   <p>KiddieGPT is a family learning product designed for school-age children in grades K–12 (roughly ages 5–18), but the account must be created and managed by a parent or legal guardian. A parent chooses the grade setting, establishes parent controls, and permits the child's use of the Service.</p>
-  <p>For a child under 13, we provide the parent or guardian with direct notice of the child information we intend to collect, how we will use it, and the providers to which it is disclosed as an integral part of the Service. We require the parent to complete parent setup, verify the parent account, and affirmatively consent before a child profile or child learning activity is enabled. Depending on the feature and applicable law, we may require an additional verification step reasonably designed to confirm that consent comes from the parent or guardian. We record the date, policy version, and scope of consent. Do not allow a child to create an account independently or submit personal information before that process is complete.</p>
+  <p>During setup, the parent portal explains how child profiles and learning tools use a child's information and asks the parent or guardian to record their choice. KiddieGPT records the date, notice version, and scope when consent is given. Where children's privacy law requires direct notice and verifiable parental consent, those requirements apply before we collect, use, or disclose a child's personal information, subject to applicable exceptions.</p>
   <ul>
     <li>Child profiles are created and managed by a parent and should use a nickname.</li>
     <li>Parent settings are protected through the parent account and available PIN controls.</li>
     <li>Children cannot publicly post or broadcast personal information through the Service.</li>
-    <li>Parents may review or delete available child-profile and account information and withdraw permission for future use.</li>
+    <li>In the parent portal's Account settings, parents can review or download available child data, withdraw consent, and request deletion. Withdrawing consent disables access to child learning tools. To remove information already collected, submit a deletion request. To stop future charges, <a href="terms.html#cancellation">cancel the subscription</a> separately.</li>
     <li>We do not condition participation on providing more child information than is reasonably necessary for a feature.</li>
   </ul>
   <p>A parent may request access to, correction of, or deletion of a child's personal information, or refuse further collection or use, through our <a href="contact.html?subject=Privacy%20request">contact form</a>. We may verify the requester's identity and relationship to the child. If you believe a child has used the Service without appropriate parent permission, contact us and we will investigate and take appropriate action.</p>
@@ -109,7 +115,7 @@
   <h2>7. Service providers</h2>
   <p>We use providers that process information for us to operate the Service:</p>
   <ul>
-    <li><strong>OpenAI</strong> — to process submitted learning content (including active-page text, selected text, files, screenshots, and scans), generate text or synthetic speech, and run automated content moderation. We use business/API settings intended to prevent request content from being used to train provider models, subject to the provider's applicable service terms.</li>
+    <li><strong>OpenAI</strong> — the default AI provider for processing submitted learning content and providing responses, automated moderation, and synthetic speech. <strong>Meta</strong> can process certain learning requests and scan transcriptions if that provider is enabled. Provider processing and retention depend on the API and service arrangement used.</li>
     <li><strong>Stripe</strong> — payment processing and billing services.</li>
     <li><strong>Vercel and contracted database or infrastructure providers</strong> — to host, run, secure, monitor, and store data for the Service.</li>
     <li><strong>Google</strong> — to provide Google sign-in if a parent chooses it.</li>
@@ -117,6 +123,8 @@
   </ul>
   <p>We limit provider access to information reasonably needed for their function, require appropriate confidentiality and security protections in our contracts where applicable, and assess providers that handle child personal information. Providers may process information only to perform services for KiddieGPT or as otherwise permitted by their agreements and applicable law. We do not disclose a child's personal information for targeted advertising.</p>
   <p>We may also disclose information when reasonably necessary to comply with law or valid legal process; protect a child, another person, our rights, or the security of the Service; investigate fraud or abuse; or complete a financing, merger, acquisition, reorganization, or sale of assets. In a business transfer, the recipient must continue to handle child information consistently with this Policy and applicable law, and we will obtain new parental consent before a material change where required.</p>
+  <h3>7.1 Chrome Web Store Limited Use</h3>
+  <p>Our use and transfer of data obtained through the Chrome extension will adhere to the <a href="https://developer.chrome.com/docs/webstore/program-policies/limited-use">Chrome Web Store User Data Policy, including its Limited Use requirements</a>. This limits how we can use or transfer extension data and when people may read it. We will obtain explicit prior consent before transferring extension user data in a merger, acquisition, or asset sale. These limits apply to extension data even where this Policy describes broader practices for other data.</p>
 
   <h2>8. Cookies &amp; local storage</h2>
   <p>The website and app may use cookies or similar storage necessary for sign-in, security, saved preferences, subscription status, and core functionality. The extension uses browser storage for settings and learning features. We do not use cross-site advertising cookies. Blocking essential storage may prevent parts of the Service from working.</p>
@@ -127,9 +135,10 @@
     <li><strong>On-device data</strong> is kept until you clear it or remove it through the browser, device, or extension.</li>
     <li><strong>AI request content</strong> is processed to return the result and is not kept by KiddieGPT as a permanent prompt archive unless a saving feature clearly says otherwise. Infrastructure and AI providers may retain limited copies for security or legal purposes under their applicable service terms.</li>
     <li><strong>Account and child-profile data</strong> is kept while needed to provide the account. After a verified deletion request, we delete or de-identify it within a reasonable operational period unless a record must be retained to prevent fraud, resolve disputes, enforce agreements, or meet legal obligations.</li>
-    <li><strong>Child usage and progress data</strong> are pruned on a rolling basis — usage counts after about 30 days, and lesson or quiz progress after about 120 days.</li>
+    <li><strong>Child usage and progress data.</strong> Usage counters support plan limits and are pruned during processing, with a default lookback of about 30 days. Synced learning activity is kept to show progress to parents. The portal prunes activity dated more than 730 days earlier when it writes a new progress record. Older entries may remain until pruning or deletion occurs.</li>
+    <li><strong>Phone scans.</strong> KiddieGPT processes the photo without saving it to the capture session. The transcription can be held with the session. The capture link expires after about five minutes, and sessions older than 30 minutes are pruned when a new capture session is created.</li>
     <li><strong>Subscription and transaction records</strong> are kept as needed for billing, tax, accounting, fraud prevention, and legal compliance.</li>
-    <li><strong>Security and server logs</strong> are generally kept for a short operational period unless an event requires longer retention for investigation or legal compliance.</li>
+    <li><strong>Security logs and diagnostics</strong> are used to troubleshoot the Service and investigate security or abuse. The issue-report system limits how many reports it keeps. That limit does not set a fixed deletion date for each report.</li>
   </ul>
   <p>Retention periods are based on the feature's purpose, the amount and sensitivity of the information, security and fraud risks, backup cycles, and legal obligations. Backup copies may persist until overwritten in the ordinary backup cycle and are isolated from routine use. We keep personal information only as long as reasonably necessary for the specific purpose for which it was collected, then delete or de-identify it using reasonable measures designed to protect against unauthorized access or use.</p>
 
@@ -155,8 +164,8 @@
 
   <h2>15. Contact us</h2>
   <p>
-    Operator — KiddieGPT, United States<br />
-    Privacy questions &amp; data requests — <a href="contact.html?subject=Privacy%20request">contact us</a><br />
+    Operator: MARRS GROUP LLC, United States<br />
+    Privacy questions &amp; data requests: <a href="mailto:privacy@marrsgrp.com">privacy@marrsgrp.com</a> or use our <a href="contact.html?subject=Privacy%20request">contact form</a><br />
     General support — <a href="contact.html?subject=Support%20request">contact support</a><br />
     See also our <a href="terms.html">Terms of Service</a>.
   </p>
